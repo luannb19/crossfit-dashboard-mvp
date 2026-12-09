@@ -202,6 +202,41 @@ def retention_monthly_cohort(df):
     return pd.DataFrame(rows)
 
 
+CORE_PROGRAM_PATTERNS = (
+    r"^CROSSFIT",
+    r"^CROSS$",
+    r"^CROSS LIGHT$",
+    r"^CROSSLIGHT$",
+    r"^CROSSKIDS$",
+    r"^CROSSFIT KIDS$",
+)
+
+
+def normalize_program(value: str) -> str:
+    return str(value).strip().upper()
+
+
+def is_hyrox_program(value: str) -> bool:
+    return "HYROX" in normalize_program(value)
+
+
+def is_core_program(value: str) -> bool:
+    prog = normalize_program(value)
+    return any(re.match(pat, prog) for pat in CORE_PROGRAM_PATTERNS)
+
+
+def hyrox_go_live_month(box_df: pd.DataFrame, min_monthly_checkins: int = 10):
+    """Primeiro mês com volume mínimo de Hyrox = go-live da box."""
+    hy = box_df[box_df["Programa"].map(is_hyrox_program)].copy()
+    if hy.empty:
+        return None
+    monthly = hy.groupby("Mês").size()
+    eligible = monthly[monthly >= min_monthly_checkins]
+    if eligible.empty:
+        return None
+    return pd.Timestamp(eligible.index.min())
+
+
 aulas_all, checkins_all, manifest = load_all_boxes()
 
 if aulas_all.empty or checkins_all.empty:
@@ -259,6 +294,22 @@ ignore_classes_with_checkins_lte = st.sidebar.number_input(
     min_value=0,
     max_value=10,
     value=1,
+    step=1,
+)
+st.sidebar.subheader("Hyrox / programas")
+hyrox_min_monthly = st.sidebar.number_input(
+    "Go-live Hyrox: mín. check-ins no mês",
+    min_value=1,
+    max_value=100,
+    value=10,
+    step=1,
+    help="Primeiro mês com pelo menos N check-ins Hyrox marca a implementação.",
+)
+hyrox_min_months_before = st.sidebar.number_input(
+    "Mín. meses pré-Hyrox para comparar",
+    min_value=1,
+    max_value=12,
+    value=2,
     step=1,
 )
 
@@ -376,8 +427,16 @@ ranking = ranking.merge(ocup_stats, on="Box", how="left")
 ranking = ranking.merge(retention_stats, on="Box", how="left")
 ranking = ranking.sort_values("retencao_media", ascending=False)
 
-tab_rank, tab_ret, tab_daily, tab_hours, tab_data = st.tabs(
-    ["Ranking", "Retenção", "Check-ins / dia", "Horários", "Dados"]
+tab_rank, tab_ret, tab_daily, tab_hours, tab_hyrox, tab_extras, tab_data = st.tabs(
+    [
+        "Ranking",
+        "Retenção",
+        "Check-ins / dia",
+        "Horários",
+        "Hyrox",
+        "Programas extras",
+        "Dados",
+    ]
 )
 
 with tab_rank:
@@ -656,6 +715,299 @@ with tab_hours:
     with h2:
         st.markdown("**Boxes abaixo da média nos piores horários**")
         st.dataframe(slot_highlights(worst_slots, "worst"), use_container_width=True, hide_index=True)
+
+with tab_hyrox:
+    st.header("Hyrox — impacto na retenção")
+    st.caption(
+        "Comparação da retenção da box (todos os programas) antes vs depois do go-live de Hyrox. "
+        "Go-live = primeiro mês com volume mínimo de check-ins Hyrox. "
+        "Boxes sem Hyrox ou sem histórico pré-Hyrox suficiente ficam de fora."
+    )
+
+    hyrox_impact_rows = []
+    hyrox_program_series = []
+    skipped = []
+
+    for box_name, box_df in checkins.groupby("Box"):
+        go_live = hyrox_go_live_month(box_df, min_monthly_checkins=int(hyrox_min_monthly))
+        if go_live is None:
+            skipped.append({"Box": box_name, "motivo": "Sem Hyrox (ou volume insuficiente)"})
+            continue
+
+        overall = retention_monthly_cohort(box_df)
+        if overall.empty:
+            skipped.append({"Box": box_name, "motivo": "Sem retenção mensal calculável"})
+            continue
+
+        before = overall[overall["periodo"] < go_live]
+        after = overall[overall["periodo"] >= go_live]
+        if len(before) < int(hyrox_min_months_before):
+            skipped.append(
+                {
+                    "Box": box_name,
+                    "motivo": (
+                        f"Só {len(before)} mês(es) pré-Hyrox "
+                        f"(go-live {go_live.strftime('%Y-%m')})"
+                    ),
+                }
+            )
+            continue
+
+        hyrox_only = box_df[box_df["Programa"].map(is_hyrox_program)].copy()
+        hyrox_ret = retention_monthly_cohort(hyrox_only)
+        if not hyrox_ret.empty:
+            hyrox_ret = hyrox_ret.copy()
+            hyrox_ret["Box"] = box_name
+            hyrox_program_series.append(hyrox_ret)
+
+        hyrox_impact_rows.append(
+            {
+                "Box": box_name,
+                "go_live": go_live,
+                "meses_antes": len(before),
+                "meses_depois": len(after),
+                "retencao_antes": before["retencao"].mean(),
+                "retencao_depois": after["retencao"].mean() if len(after) else np.nan,
+                "delta_pp": (
+                    after["retencao"].mean() - before["retencao"].mean()
+                    if len(after)
+                    else np.nan
+                ),
+                "retencao_hyrox_media": (
+                    hyrox_ret["retencao"].mean() if not hyrox_ret.empty else np.nan
+                ),
+                "checkins_hyrox": int(len(hyrox_only)),
+                "alunos_hyrox": int(hyrox_only["Cliente Limpo"].nunique()),
+            }
+        )
+
+    impact = pd.DataFrame(hyrox_impact_rows)
+    if impact.empty:
+        st.warning(
+            "Nenhuma box elegível para antes/depois. "
+            "Ajuste o volume mínimo de go-live ou o mínimo de meses pré-Hyrox."
+        )
+    else:
+        impact = impact.sort_values("delta_pp", ascending=False)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Boxes na análise", len(impact))
+        c2.metric("Média retenção antes", format_pct(impact["retencao_antes"].mean()))
+        c3.metric("Média retenção depois", format_pct(impact["retencao_depois"].mean()))
+        c4.metric(
+            "Delta médio",
+            (
+                f"{impact['delta_pp'].mean():+.1%}"
+                if impact["delta_pp"].notna().any()
+                else "-"
+            ),
+        )
+
+        show_impact = impact.copy()
+        show_impact["go_live"] = show_impact["go_live"].dt.strftime("%Y-%m")
+        show_impact["retencao_antes"] = show_impact["retencao_antes"].map(format_pct)
+        show_impact["retencao_depois"] = show_impact["retencao_depois"].map(format_pct)
+        show_impact["delta_pp"] = show_impact["delta_pp"].map(
+            lambda v: f"{v:+.1%}" if pd.notna(v) else "-"
+        )
+        show_impact["retencao_hyrox_media"] = show_impact["retencao_hyrox_media"].map(
+            format_pct
+        )
+        st.dataframe(show_impact, use_container_width=True, hide_index=True)
+
+        fig = go.Figure()
+        fig.add_trace(
+            go.Bar(
+                name="Antes Hyrox",
+                x=impact["Box"],
+                y=impact["retencao_antes"],
+            )
+        )
+        fig.add_trace(
+            go.Bar(
+                name="Depois Hyrox",
+                x=impact["Box"],
+                y=impact["retencao_depois"],
+            )
+        )
+        fig.update_layout(
+            barmode="group",
+            title="Retenção média da box — antes vs depois do Hyrox",
+            yaxis_tickformat=".0%",
+            yaxis_title="Retenção",
+            xaxis_title="",
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("Retenção do programa Hyrox")
+    st.caption(
+        "Mesmo cálculo de coorte M-1 → M, mas só com check-ins de programas Hyrox. "
+        "Base = alunos com Hyrox em M-1; retidos = voltaram em Hyrox em M."
+    )
+    if not hyrox_program_series:
+        st.info("Sem série de retenção Hyrox suficiente nas boxes selecionadas.")
+    else:
+        hyrox_ret_all = pd.concat(hyrox_program_series, ignore_index=True)
+        hyrox_ret_f = hyrox_ret_all[
+            (hyrox_ret_all["periodo"] >= start_date.to_period("M").to_timestamp())
+            & (hyrox_ret_all["periodo"] <= end_date.to_period("M").to_timestamp())
+        ]
+        summary_hy = (
+            hyrox_ret_f.groupby("Box")
+            .agg(
+                retencao_hyrox_media=("retencao", "mean"),
+                retencao_hyrox_mediana=("retencao", "median"),
+                meses=("retencao", "count"),
+                base_media=("alunos_base", "mean"),
+            )
+            .reset_index()
+            .sort_values("retencao_hyrox_media", ascending=False)
+        )
+        st.dataframe(
+            summary_hy.assign(
+                retencao_hyrox_media=lambda d: d["retencao_hyrox_media"].map(format_pct),
+                retencao_hyrox_mediana=lambda d: d["retencao_hyrox_mediana"].map(
+                    format_pct
+                ),
+                base_media=lambda d: d["base_media"].map(lambda v: format_num(v, 0)),
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+        fig = px.line(
+            hyrox_ret_f,
+            x="periodo",
+            y="retencao",
+            color="Box",
+            markers=True,
+            title="Evolução da retenção Hyrox (coorte M-1 → M)",
+        )
+        fig.update_layout(
+            yaxis_tickformat=".0%",
+            xaxis_title="Mês",
+            yaxis_title="Retenção Hyrox",
+        )
+        style_period_line(fig, hyrox_ret_f["periodo"], kind="month")
+        st.plotly_chart(fig, use_container_width=True)
+
+    if skipped:
+        with st.expander("Boxes fora da análise antes/depois"):
+            st.dataframe(pd.DataFrame(skipped), use_container_width=True, hide_index=True)
+
+
+with tab_extras:
+    st.header("Programas extras — retenção")
+    st.caption(
+        "Visão simples da retenção coorte M-1 → M por programa não-core "
+        "(fora de CrossFit/Cross/Cross Light/Kids). Inclui Hyrox e demais especialidades."
+    )
+
+    extras_base = checkins_f[~checkins_f["Programa"].map(is_core_program)].copy()
+    if extras_base.empty:
+        st.info("Sem check-ins de programas extras no filtro atual.")
+    else:
+        program_options = sorted(extras_base["Programa"].map(normalize_program).unique())
+        # default: top volume extras excluding one-off events if possible
+        volume = (
+            extras_base.assign(ProgramaNorm=lambda d: d["Programa"].map(normalize_program))
+            .groupby("ProgramaNorm")
+            .size()
+            .sort_values(ascending=False)
+        )
+        default_programs = volume.head(8).index.tolist()
+        selected_programs = st.multiselect(
+            "Programas",
+            options=program_options,
+            default=[p for p in default_programs if p in program_options],
+            key="extra_programs",
+        )
+
+        if not selected_programs:
+            st.warning("Selecione ao menos um programa.")
+        else:
+            extra_rows = []
+            extra_series = []
+            for program_name in selected_programs:
+                prog_df = checkins[
+                    checkins["Programa"].map(normalize_program) == program_name
+                ].copy()
+                if prog_df.empty:
+                    continue
+                # retenção do programa na rede (todas as boxes selecionadas juntas)
+                network_ret = retention_monthly_cohort(prog_df)
+                if network_ret.empty:
+                    continue
+                in_period = network_ret[
+                    (network_ret["periodo"] >= start_date.to_period("M").to_timestamp())
+                    & (network_ret["periodo"] <= end_date.to_period("M").to_timestamp())
+                ]
+                if in_period.empty:
+                    continue
+                tmp = in_period.copy()
+                tmp["Programa"] = program_name
+                extra_series.append(tmp)
+                extra_rows.append(
+                    {
+                        "Programa": program_name,
+                        "boxes": int(prog_df["Box"].nunique()),
+                        "checkins": int(len(prog_df)),
+                        "alunos": int(prog_df["Cliente Limpo"].nunique()),
+                        "retencao_media": in_period["retencao"].mean(),
+                        "retencao_mediana": in_period["retencao"].median(),
+                        "meses": int(len(in_period)),
+                    }
+                )
+
+            extras_summary = pd.DataFrame(extra_rows).sort_values(
+                "retencao_media", ascending=False
+            )
+            if extras_summary.empty:
+                st.info("Sem retenção calculável para os programas escolhidos.")
+            else:
+                st.dataframe(
+                    extras_summary.assign(
+                        retencao_media=lambda d: d["retencao_media"].map(format_pct),
+                        retencao_mediana=lambda d: d["retencao_mediana"].map(format_pct),
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                fig = px.bar(
+                    extras_summary.sort_values("retencao_media", ascending=True),
+                    x="retencao_media",
+                    y="Programa",
+                    orientation="h",
+                    title="Retenção média por programa extra",
+                )
+                fig.update_layout(
+                    xaxis_tickformat=".0%",
+                    xaxis_title="Retenção média",
+                    yaxis_title="",
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+                if extra_series:
+                    series_all = pd.concat(extra_series, ignore_index=True)
+                    focus = st.selectbox(
+                        "Evolução mensal do programa",
+                        options=sorted(series_all["Programa"].unique()),
+                        key="extra_program_focus",
+                    )
+                    focus_df = series_all[series_all["Programa"] == focus]
+                    fig = px.line(
+                        focus_df,
+                        x="periodo",
+                        y="retencao",
+                        markers=True,
+                        title=f"Retenção mensal — {focus}",
+                    )
+                    fig.update_layout(
+                        yaxis_tickformat=".0%",
+                        xaxis_title="Mês",
+                        yaxis_title="Retenção",
+                    )
+                    style_period_line(fig, focus_df["periodo"], kind="month")
+                    st.plotly_chart(fig, use_container_width=True)
+
 
 with tab_data:
     st.header("Dados e validação")
