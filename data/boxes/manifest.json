@@ -1,0 +1,70 @@
+{
+  "generated_at": "2026-12-09T14:30:44.294225+00:00",
+  "source": "seed_from_local_csv",
+  "demo": true,
+  "box_count": 4,
+  "boxes": [
+    {
+      "slug": "bah",
+      "name": "BAH",
+      "source_folder": "seed_from_local_csv",
+      "ocupacao_file": "data/aulas.csv",
+      "checkins_file": "data/checkins.csv",
+      "aulas_rows": 9490,
+      "checkins_rows": 13637,
+      "aulas_min_date": "2024-08-01",
+      "aulas_max_date": "2026-08-31",
+      "checkins_min_date": "2024-08-01",
+      "checkins_max_date": "2026-08-31",
+      "aulas_parquet": "data/boxes/bah/aulas.parquet",
+      "checkins_parquet": "data/boxes/bah/checkins.parquet"
+    },
+    {
+      "slug": "canoas",
+      "name": "Canoas",
+      "source_folder": "seed_from_local_csv",
+      "ocupacao_file": "data/aulas.csv",
+      "checkins_file": "data/checkins.csv",
+      "aulas_rows": 9490,
+      "checkins_rows": 12110,
+      "aulas_min_date": "2024-08-01",
+      "aulas_max_date": "2026-08-31",
+      "checkins_min_date": "2024-08-01",
+      "checkins_max_date": "2026-08-31",
+      "aulas_parquet": "data/boxes/canoas/aulas.parquet",
+      "checkins_parquet": "data/boxes/canoas/checkins.parquet"
+    },
+    {
+      "slug": "menino-deus",
+      "name": "Menino Deus",
+      "source_folder": "seed_from_local_csv",
+      "ocupacao_file": "data/aulas.csv",
+      "checkins_file": "data/checkins.csv",
+      "aulas_rows": 9490,
+      "checkins_rows": 10073,
+      "aulas_min_date": "2024-08-01",
+      "aulas_max_date": "2026-08-31",
+      "checkins_min_date": "2024-08-01",
+      "checkins_max_date": "2026-08-31",
+      "aulas_parquet": "data/boxes/menino-deus/aulas.parquet",
+      "checkins_parquet": "data/boxes/menino-deus/checkins.parquet"
+    },
+    {
+      "slug": "petropolis",
+      "name": "Petrópolis",
+      "source_folder": "seed_from_local_csv",
+      "ocupacao_file": "data/aulas.csv",
+      "checkins_file": "data/checkins.csv",
+      "aulas_rows": 9490,
+      "checkins_rows": 14877,
+      "aulas_min_date": "2024-08-01",
+      "aulas_max_date": "2026-08-31",
+      "checkins_min_date": "2024-08-01",
+      "checkins_max_date": "2026-08-31",
+      "aulas_parquet": "data/boxes/petropolis/aulas.parquet",
+      "checkins_parquet": "data/boxes/petropolis/checkins.parquet"
+    }
+  ],
+  "errors": [],
+  "note": "Substitua rodando scripts/ingest_sfrc_boxes.py com a pasta SFRC real."
+}

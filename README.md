@@ -4,14 +4,54 @@ Monorepo do projeto InsightFlow.
 
 ## Dashboard Streamlit (CrossFit)
 
-Dashboard em Streamlit para análise de aquisição, performance, engajamento e retenção da rede CrossFit.
+Dois apps Streamlit no mesmo repo:
+
+1. **Box individual (com aquisição):** `crossfit_dashboard.py`
+2. **Comparativo de franquias (sem aquisição):** `franchise_dashboard.py`
 
 ### Rodar localmente
 
 ```bash
 pip install -r requirements.txt
 streamlit run crossfit_dashboard.py
+# ou
+streamlit run franchise_dashboard.py
 ```
+
+### Dados multi-box (franquias)
+
+Os Parquets versionados ficam em `data/boxes/`.
+
+Para carregar as 14 boxes a partir da pasta local `~/Downloads/SFRC`:
+
+```bash
+python scripts/ingest_sfrc_boxes.py --source ~/Downloads/SFRC
+```
+
+Se a pasta SFRC não estiver disponível nesta máquina, dá para gerar um seed de demonstração a partir dos CSVs já existentes:
+
+```bash
+python scripts/seed_boxes_from_local_csv.py
+```
+
+Depois do ingest/seed:
+
+```bash
+git add data/boxes
+git commit -m "update franchise box data"
+git push
+```
+
+### Deploy Streamlit Cloud
+
+Crie **dois apps** apontando para o mesmo repo `luannb19/crossfit-dashboard-mvp`:
+
+| App | Main file |
+|---|---|
+| Dashboard box | `crossfit_dashboard.py` |
+| Comparativo franquias | `franchise_dashboard.py` |
+
+Requirements: `requirements.txt` (inclui `pyarrow`, `lxml`, `html5lib`).
 
 ## 📦 Estrutura
 
