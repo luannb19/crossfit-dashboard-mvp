@@ -702,13 +702,14 @@ ranking = ranking.merge(ocup_stats, on="Box", how="left")
 ranking = ranking.merge(retention_stats, on="Box", how="left")
 ranking = ranking.sort_values("retencao_media", ascending=False)
 
-tab_rank, tab_ret, tab_daily, tab_hours, tab_hyrox, tab_extras, tab_data = st.tabs(
+tab_rank, tab_ret, tab_daily, tab_hours, tab_hyrox, tab_pass, tab_extras, tab_data = st.tabs(
     [
         "Ranking",
         "Retenção",
         "Check-ins / dia",
         "Horários",
         "Hyrox",
+        "Pass (Gympass/TP)",
         "Programas extras",
         "Dados",
     ]
@@ -1495,6 +1496,418 @@ with tab_hyrox:
             st.dataframe(
                 pd.DataFrame(skipped), use_container_width=True, hide_index=True
             )
+
+
+with tab_pass:
+    st.header("Gympass & Total Pass")
+    st.caption(
+        "Alunos Pass = Gympass + Total Pass (Wellhub conta como Gympass). "
+        "A box tipicamente recebe valor cheio a partir de ~12–13 check-ins/mês no contrato Pass — "
+        "por isso a média/mediana de check-ins por aluno importa tanto quanto o volume. "
+        "Retenção = coorte M-1 → M **dentro do mesmo canal** (Pass→Pass, Contrato→Contrato)."
+    )
+
+    PASS_ORIGINS = {"Gympass", "Total Pass"}
+    FULL_VALUE_CHECKINS = 12
+
+    pass_f = checkins_f[checkins_f["Origem Grupo"].isin(PASS_ORIGINS)].copy()
+
+    if pass_f.empty:
+        st.info("Sem check-ins Gympass/Total Pass no filtro atual.")
+    else:
+        # --- student-month grain for Pass ---
+        pass_student_month = (
+            pass_f.groupby(["Box", "Mês", "Cliente Limpo", "Origem Grupo"])
+            .size()
+            .rename("checkins")
+            .reset_index()
+        )
+        # pessoa pode ter Gympass e TP no mesmo mês; consolida check-ins
+        pass_student_month_all = (
+            pass_student_month.groupby(["Box", "Mês", "Cliente Limpo"], as_index=False)
+            .agg(checkins=("checkins", "sum"))
+        )
+
+        monthly_alunos_pass = (
+            pass_student_month_all.groupby(["Box", "Mês"])["Cliente Limpo"]
+            .nunique()
+            .rename("alunos_pass")
+            .reset_index()
+        )
+
+        box_pass_stats = (
+            monthly_alunos_pass.groupby("Box")
+            .agg(
+                alunos_pass_media_mes=("alunos_pass", "mean"),
+                alunos_pass_mediana_mes=("alunos_pass", "median"),
+                meses=("alunos_pass", "count"),
+            )
+            .reset_index()
+        )
+        box_checkin_stats = (
+            pass_student_month_all.groupby("Box")
+            .agg(
+                checkins_media=("checkins", "mean"),
+                checkins_mediana=("checkins", "median"),
+                pct_valor_cheio=(
+                    "checkins",
+                    lambda s: (s >= FULL_VALUE_CHECKINS).mean(),
+                ),
+                alunos_pass_unicos_periodo=("Cliente Limpo", "nunique"),
+                student_months=("Cliente Limpo", "size"),
+            )
+            .reset_index()
+        )
+
+        # breakdown Gympass / Total Pass volumes
+        by_canal_month = (
+            pass_student_month.groupby(["Box", "Mês", "Origem Grupo"])["Cliente Limpo"]
+            .nunique()
+            .rename("alunos")
+            .reset_index()
+        )
+        canal_avg = (
+            by_canal_month.groupby(["Box", "Origem Grupo"])["alunos"]
+            .mean()
+            .unstack(fill_value=0)
+            .reset_index()
+            .rename(
+                columns={
+                    "Gympass": "alunos_gympass_media_mes",
+                    "Total Pass": "alunos_totalpass_media_mes",
+                }
+            )
+        )
+        for col in ["alunos_gympass_media_mes", "alunos_totalpass_media_mes"]:
+            if col not in canal_avg.columns:
+                canal_avg[col] = 0.0
+
+        # Retenção por canal (histórico completo da box, recorte no período)
+        period_lo = start_date.to_period("M").to_timestamp()
+        period_hi = end_date.to_period("M").to_timestamp()
+
+        def box_retention_for_origin(origin_filter, label):
+            rows = []
+            for box_name, box_df in checkins.groupby("Box"):
+                if box_name not in selected_boxes:
+                    continue
+                subset = box_df[box_df["Origem Grupo"].isin(origin_filter)].copy()
+                if subset.empty:
+                    continue
+                monthly = retention_monthly_cohort(subset)
+                if monthly.empty:
+                    continue
+                in_period = monthly[
+                    (monthly["periodo"] >= period_lo)
+                    & (monthly["periodo"] <= period_hi)
+                ]
+                if in_period.empty:
+                    continue
+                rows.append(
+                    {
+                        "Box": box_name,
+                        f"retencao_{label}": in_period["retencao"].mean(),
+                        f"retencao_{label}_mediana": in_period["retencao"].median(),
+                        f"meses_{label}": int(len(in_period)),
+                    }
+                )
+            return pd.DataFrame(rows)
+
+        ret_pass = box_retention_for_origin(PASS_ORIGINS, "pass")
+        ret_gym = box_retention_for_origin({"Gympass"}, "gympass")
+        ret_tp = box_retention_for_origin({"Total Pass"}, "totalpass")
+        ret_contrato = box_retention_for_origin({"Contrato Box"}, "contrato")
+
+        pass_ranking = (
+            box_pass_stats.merge(box_checkin_stats, on="Box", how="left")
+            .merge(canal_avg, on="Box", how="left")
+            .merge(ret_pass, on="Box", how="left")
+            .merge(ret_gym, on="Box", how="left")
+            .merge(ret_tp, on="Box", how="left")
+            .merge(ret_contrato, on="Box", how="left")
+        )
+        for col in [
+            "retencao_pass",
+            "retencao_gympass",
+            "retencao_totalpass",
+            "retencao_contrato",
+        ]:
+            if col not in pass_ranking.columns:
+                pass_ranking[col] = np.nan
+        pass_ranking["delta_retencao_pass_vs_contrato"] = (
+            pass_ranking["retencao_pass"] - pass_ranking["retencao_contrato"]
+        )
+        pass_ranking["alunos_pass_media_mes"] = pass_ranking[
+            "alunos_pass_media_mes"
+        ].round(1)
+        pass_ranking["alunos_pass_mediana_mes"] = pass_ranking[
+            "alunos_pass_mediana_mes"
+        ].round(1)
+        pass_ranking["alunos_gympass_media_mes"] = pass_ranking[
+            "alunos_gympass_media_mes"
+        ].round(1)
+        pass_ranking["alunos_totalpass_media_mes"] = pass_ranking[
+            "alunos_totalpass_media_mes"
+        ].round(1)
+        pass_ranking["checkins_media"] = pass_ranking["checkins_media"].round(1)
+        pass_ranking["checkins_mediana"] = pass_ranking["checkins_mediana"].round(1)
+
+        # mínimo de student-months para destaques (evita box com 4 visitas)
+        MIN_SM = 30
+        highlightable = pass_ranking[
+            pass_ranking["student_months"].fillna(0) >= MIN_SM
+        ].copy()
+
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric(
+            "Alunos Pass/mês (média rede)",
+            format_num(monthly_alunos_pass["alunos_pass"].mean(), 0),
+        )
+        c2.metric(
+            "Check-ins/aluno Pass (média)",
+            format_num(pass_student_month_all["checkins"].mean(), 1),
+        )
+        c3.metric(
+            "Check-ins/aluno Pass (mediana)",
+            format_num(pass_student_month_all["checkins"].median(), 1),
+        )
+        c4.metric(
+            f"% com ≥{FULL_VALUE_CHECKINS} check-ins",
+            format_pct((pass_student_month_all["checkins"] >= FULL_VALUE_CHECKINS).mean()),
+        )
+        c5.metric(
+            "Retenção Pass média rede",
+            format_pct(pass_ranking["retencao_pass"].mean()),
+        )
+
+        st.subheader("Destaques — performance Pass")
+        st.caption(
+            f"Só boxes com ≥{MIN_SM} student-months Pass no filtro. "
+            "Positivo = mais check-ins/aluno ou melhor retenção Pass; negativo = o inverso."
+        )
+        if highlightable.empty:
+            st.info("Poucos dados Pass para montar destaques.")
+        else:
+            by_checkins = highlightable.sort_values("checkins_media", ascending=False)
+            by_ret = highlightable.dropna(subset=["retencao_pass"]).sort_values(
+                "retencao_pass", ascending=False
+            )
+            d1, d2 = st.columns(2)
+            with d1:
+                st.markdown("**Melhor média de check-ins Pass**")
+                top_ci = by_checkins.head(3)
+                for _, row in top_ci.iterrows():
+                    st.write(
+                        f"• **{row['Box']}** — {format_num(row['checkins_media'], 1)} "
+                        f"check-ins/aluno (mediana {format_num(row['checkins_mediana'], 1)}; "
+                        f"{format_pct(row['pct_valor_cheio'])} ≥{FULL_VALUE_CHECKINS})"
+                    )
+                st.markdown("**Melhor retenção Pass**")
+                if by_ret.empty:
+                    st.write("—")
+                else:
+                    for _, row in by_ret.head(3).iterrows():
+                        st.write(
+                            f"• **{row['Box']}** — {format_pct(row['retencao_pass'])} "
+                            f"(contrato {format_pct(row['retencao_contrato'])})"
+                        )
+            with d2:
+                st.markdown("**Pior média de check-ins Pass**")
+                bottom_ci = by_checkins.tail(3).iloc[::-1]
+                for _, row in bottom_ci.iterrows():
+                    st.write(
+                        f"• **{row['Box']}** — {format_num(row['checkins_media'], 1)} "
+                        f"check-ins/aluno (mediana {format_num(row['checkins_mediana'], 1)}; "
+                        f"{format_pct(row['pct_valor_cheio'])} ≥{FULL_VALUE_CHECKINS})"
+                    )
+                st.markdown("**Pior retenção Pass**")
+                if by_ret.empty:
+                    st.write("—")
+                else:
+                    for _, row in by_ret.tail(3).iloc[::-1].iterrows():
+                        st.write(
+                            f"• **{row['Box']}** — {format_pct(row['retencao_pass'])} "
+                            f"(contrato {format_pct(row['retencao_contrato'])})"
+                        )
+
+        st.subheader("Comparativo por box")
+        show_pass = pass_ranking.sort_values(
+            "checkins_media", ascending=False
+        ).copy()
+        st.dataframe(
+            show_pass.assign(
+                alunos_pass_media_mes=lambda d: d["alunos_pass_media_mes"].map(
+                    lambda v: format_num(v, 1)
+                ),
+                alunos_pass_mediana_mes=lambda d: d["alunos_pass_mediana_mes"].map(
+                    lambda v: format_num(v, 1)
+                ),
+                alunos_gympass_media_mes=lambda d: d["alunos_gympass_media_mes"].map(
+                    lambda v: format_num(v, 1)
+                ),
+                alunos_totalpass_media_mes=lambda d: d[
+                    "alunos_totalpass_media_mes"
+                ].map(lambda v: format_num(v, 1)),
+                checkins_media=lambda d: d["checkins_media"].map(
+                    lambda v: format_num(v, 1)
+                ),
+                checkins_mediana=lambda d: d["checkins_mediana"].map(
+                    lambda v: format_num(v, 1)
+                ),
+                pct_valor_cheio=lambda d: d["pct_valor_cheio"].map(format_pct),
+                retencao_pass=lambda d: d["retencao_pass"].map(format_pct),
+                retencao_gympass=lambda d: d["retencao_gympass"].map(format_pct),
+                retencao_totalpass=lambda d: d["retencao_totalpass"].map(format_pct),
+                retencao_contrato=lambda d: d["retencao_contrato"].map(format_pct),
+                delta_retencao_pass_vs_contrato=lambda d: d[
+                    "delta_retencao_pass_vs_contrato"
+                ].map(lambda v: f"{v:+.1%}" if pd.notna(v) else "-"),
+            )[
+                [
+                    "Box",
+                    "alunos_pass_media_mes",
+                    "alunos_pass_mediana_mes",
+                    "alunos_gympass_media_mes",
+                    "alunos_totalpass_media_mes",
+                    "checkins_media",
+                    "checkins_mediana",
+                    "pct_valor_cheio",
+                    "retencao_pass",
+                    "retencao_gympass",
+                    "retencao_totalpass",
+                    "retencao_contrato",
+                    "delta_retencao_pass_vs_contrato",
+                ]
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        g1, g2 = st.columns(2)
+        with g1:
+            fig = px.bar(
+                pass_ranking.sort_values("checkins_media", ascending=True),
+                x="checkins_media",
+                y="Box",
+                orientation="h",
+                title="Média de check-ins por aluno Pass",
+            )
+            fig.add_vline(
+                x=FULL_VALUE_CHECKINS,
+                line_dash="dash",
+                annotation_text=f"valor cheio (~{FULL_VALUE_CHECKINS})",
+            )
+            fig.update_layout(xaxis_title="Check-ins/aluno (média)", yaxis_title="")
+            st.plotly_chart(fig, use_container_width=True)
+        with g2:
+            ret_plot = pass_ranking.dropna(subset=["retencao_pass", "retencao_contrato"])
+            if ret_plot.empty:
+                st.info("Sem retenção Pass/Contrato comparável.")
+            else:
+                fig = go.Figure()
+                fig.add_trace(
+                    go.Bar(
+                        name="Pass",
+                        x=ret_plot["Box"],
+                        y=ret_plot["retencao_pass"],
+                    )
+                )
+                fig.add_trace(
+                    go.Bar(
+                        name="Contrato Box",
+                        x=ret_plot["Box"],
+                        y=ret_plot["retencao_contrato"],
+                    )
+                )
+                fig.update_layout(
+                    barmode="group",
+                    title="Retenção média: Pass vs Contrato",
+                    yaxis_tickformat=".0%",
+                    yaxis_title="Retenção",
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("Evolução mensal — alunos Pass e check-ins/aluno")
+        focus_box = st.selectbox(
+            "Box",
+            options=["Rede"] + sorted(pass_ranking["Box"].tolist()),
+            key="pass_focus_box",
+        )
+        if focus_box == "Rede":
+            evol_alunos = (
+                monthly_alunos_pass.groupby("Mês")["alunos_pass"]
+                .sum()
+                .rename("alunos_pass")
+                .reset_index()
+            )
+            evol_ci = (
+                pass_student_month_all.groupby("Mês")
+                .agg(
+                    checkins_media=("checkins", "mean"),
+                    checkins_mediana=("checkins", "median"),
+                )
+                .reset_index()
+            )
+        else:
+            evol_alunos = monthly_alunos_pass[
+                monthly_alunos_pass["Box"] == focus_box
+            ][["Mês", "alunos_pass"]].copy()
+            evol_ci = (
+                pass_student_month_all[
+                    pass_student_month_all["Box"] == focus_box
+                ]
+                .groupby("Mês")
+                .agg(
+                    checkins_media=("checkins", "mean"),
+                    checkins_mediana=("checkins", "median"),
+                )
+                .reset_index()
+            )
+
+        e1, e2 = st.columns(2)
+        with e1:
+            fig = px.line(
+                evol_alunos,
+                x="Mês",
+                y="alunos_pass",
+                markers=True,
+                title=f"Alunos Pass por mês — {focus_box}",
+            )
+            style_period_line(fig, evol_alunos["Mês"], kind="month")
+            st.plotly_chart(fig, use_container_width=True)
+        with e2:
+            if evol_ci.empty:
+                st.info("Sem série de check-ins.")
+            else:
+                fig = go.Figure()
+                fig.add_trace(
+                    go.Scatter(
+                        name="Média",
+                        x=evol_ci["Mês"],
+                        y=evol_ci["checkins_media"],
+                        mode="lines+markers",
+                    )
+                )
+                fig.add_trace(
+                    go.Scatter(
+                        name="Mediana",
+                        x=evol_ci["Mês"],
+                        y=evol_ci["checkins_mediana"],
+                        mode="lines+markers",
+                    )
+                )
+                fig.add_hline(
+                    y=FULL_VALUE_CHECKINS,
+                    line_dash="dash",
+                    annotation_text=f"~{FULL_VALUE_CHECKINS} valor cheio",
+                )
+                fig.update_layout(
+                    title=f"Check-ins/aluno Pass — {focus_box}",
+                    xaxis_title="Mês",
+                    yaxis_title="Check-ins",
+                )
+                style_period_line(fig, evol_ci["Mês"], kind="month")
+                st.plotly_chart(fig, use_container_width=True)
 
 
 with tab_extras:
