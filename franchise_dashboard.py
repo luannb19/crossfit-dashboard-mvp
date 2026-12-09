@@ -317,7 +317,7 @@ def brazilian_holiday_dates(years):
 def count_hyrox_primary_students(
     df: pd.DataFrame,
     threshold: float = 0.60,
-    min_checkins_mes: int = 2,
+    min_checkins_mes: int = 3,
 ) -> pd.DataFrame:
     """Média mensal de alunos com share Hyrox >= threshold.
 
@@ -326,7 +326,8 @@ def count_hyrox_primary_students(
     acumulada de 1–2 anos e parecer que a box tem centenas de alunos Hyrox.
 
     Inclui Contrato Box + Gympass + Total Pass. Para não inflar com visita
-    única, só conta quem teve >= min_checkins_mes check-ins no mês.
+    única, só conta quem teve >= min_checkins_mes check-ins no mês
+    (default 3 ≡ total_checkins > 2).
     O "último mês" é o último mês **completo** no recorte (ignora mês parcial).
     """
     empty_cols = [
@@ -1226,7 +1227,7 @@ with tab_hyrox:
             "Mesma coorte M-1 → M. CrossFit = programas core (CrossFit / Cross / Cross Light / Kids). "
             "Aluno Hyrox primário = em cada mês, ≥60% dos check-ins da pessoa foram Hyrox. "
             "Contagens incluem Contrato + Gympass + Total Pass, mas só quem teve "
-            "**≥2 check-ins no mês** (evita inflar com visita única). "
+            "**>2 check-ins no mês** (≥3; evita inflar com visita única). "
             "`alunos_box_ultimo_mes` = último mês completo do filtro; "
             "colunas contrato/gympass/totalpass mostram o breakdown; "
             "`pct_hyrox_periodo` = média mensal de (Hyrox primários / alunos da box)."
