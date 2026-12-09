@@ -1,7 +1,7 @@
 import json
 import re
 import unicodedata
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -77,15 +77,139 @@ st.caption(
 
 
 def format_pct(value):
+    """Percentual com 1 casa decimal (pt-BR)."""
     if pd.isna(value) or value is None:
         return "-"
-    return f"{value:.1%}"
+    return f"{value * 100:.1f}%".replace(".", ",")
 
 
 def format_num(value, decimals=1):
+    """Número com separador de milhar no padrão brasileiro."""
     if pd.isna(value) or value is None:
         return "-"
-    return f"{value:.{decimals}f}"
+    if decimals == 0:
+        return f"{int(round(value)):,}".replace(",", ".")
+    formatted = f"{value:,.{decimals}f}"
+    return formatted.replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def is_complete_month(month, data_max) -> bool:
+    """Mês completo se a data máxima REAL dos dados for >= último dia do mês."""
+    if month is None or pd.isna(month) or data_max is None or pd.isna(data_max):
+        return False
+    month = pd.Timestamp(month).to_period("M").to_timestamp()
+    data_max = pd.Timestamp(data_max).normalize()
+    month_end = (month + pd.offsets.MonthEnd(0)).normalize()
+    return data_max >= month_end
+
+
+def last_complete_month(months, data_max):
+    """Último mês completo dentro de uma coleção de meses."""
+    months = pd.to_datetime(pd.Series(list(months)), errors="coerce").dropna().sort_values()
+    complete = [m for m in months if is_complete_month(m, data_max)]
+    if not complete:
+        return None
+    return pd.Timestamp(complete[-1])
+
+
+def filter_future_checkins(df: pd.DataFrame, today=None):
+    """Descarta check-ins com data > hoje (agendamentos). Retorna (df_limpo, descartes_por_box)."""
+    if today is None:
+        today = pd.Timestamp(date.today())
+    else:
+        today = pd.Timestamp(today).normalize()
+    if df.empty or "Data Base" not in df.columns:
+        return df.copy(), pd.DataFrame(columns=["Box", "linhas_futuras_descartadas"])
+    future_mask = df["Data Base"] > today
+    discarded = (
+        df.loc[future_mask]
+        .groupby("Box")
+        .size()
+        .rename("linhas_futuras_descartadas")
+        .reset_index()
+        if future_mask.any()
+        else pd.DataFrame(columns=["Box", "linhas_futuras_descartadas"])
+    )
+    return df.loc[~future_mask].copy(), discarded
+
+
+def occupancy_coverage(aulas_df: pd.DataFrame) -> pd.DataFrame:
+    """Cobertura de ocupação por box: min/max, dias com aula, aulas/dia média."""
+    if aulas_df.empty:
+        return pd.DataFrame(
+            columns=[
+                "Box",
+                "data_min",
+                "data_max",
+                "dias_com_aula",
+                "aulas_total",
+                "aulas_por_dia_media",
+                "meses_cobertura",
+                "cobertura_fraca",
+            ]
+        )
+    tmp = aulas_df.dropna(subset=["Data"]).copy()
+    rows = []
+    for box_name, g in tmp.groupby("Box"):
+        dmin = g["Data"].min()
+        dmax = g["Data"].max()
+        dias = g["Data"].dt.normalize().nunique()
+        aulas_total = len(g)
+        aulas_por_dia = aulas_total / dias if dias else np.nan
+        if pd.notna(dmin) and pd.notna(dmax):
+            meses = (dmax.to_period("M") - dmin.to_period("M")).n + 1
+        else:
+            meses = 0
+        fraca = (meses < 6) or (pd.notna(aulas_por_dia) and aulas_por_dia < 5)
+        rows.append(
+            {
+                "Box": box_name,
+                "data_min": dmin,
+                "data_max": dmax,
+                "dias_com_aula": int(dias),
+                "aulas_total": int(aulas_total),
+                "aulas_por_dia_media": round(aulas_por_dia, 2) if pd.notna(aulas_por_dia) else np.nan,
+                "meses_cobertura": int(meses),
+                "cobertura_fraca": bool(fraca),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def synthesize_saturday_classes_from_checkins(checkins_df: pd.DataFrame) -> pd.DataFrame:
+    """Gera aulas sintéticas de sábado a partir de TREINO DE SÁBADO / HYROX DE SÁBADO.
+
+    Usado quando o arquivo de ocupação subconta sábados. Sem capacidade → Ocupacao Pct NaN.
+    """
+    if checkins_df.empty:
+        return pd.DataFrame()
+    prog = checkins_df["Programa"].map(normalize_program)
+    mask = prog.isin({"TREINO DE SÁBADO", "TREINO DE SABADO", "HYROX DE SÁBADO", "HYROX DE SABADO"})
+    sab = checkins_df.loc[mask].copy()
+    if sab.empty:
+        return pd.DataFrame()
+    sab["Data Check-in"] = pd.to_datetime(sab["Data Check-in"], errors="coerce")
+    sab["Data"] = pd.to_datetime(sab["Data Base"], errors="coerce").dt.normalize()
+    sab = sab[sab["Data"].dt.day_of_week == 5]
+    if sab.empty:
+        return pd.DataFrame()
+    sab["Hora"] = sab["Data Check-in"].dt.hour
+    sab["Hora"] = sab["Hora"].fillna(9).astype(int)
+    grouped = (
+        sab.groupby(["Box", "Data", "Hora", "Programa"], as_index=False)
+        .size()
+        .rename(columns={"size": "Checkins Aula"})
+    )
+    grouped["Capacidade Aula"] = np.nan
+    grouped["Ocupacao Pct"] = np.nan
+    grouped["Ocupação"] = grouped["Checkins Aula"].astype(str) + "/?"
+    grouped["% de Ocupação"] = np.nan
+    grouped["Horário"] = grouped["Hora"].map(lambda h: f"{h:02d}:00 - {h+1:02d}:00")
+    grouped["Dia Semana EN"] = "Saturday"
+    grouped["Dia Semana"] = "Sábado"
+    grouped["Semana"] = week_start(grouped["Data"])
+    grouped["Mês"] = month_start(grouped["Data"])
+    return grouped
 
 
 _PARTNER_SUFFIX_RE = re.compile(
@@ -139,7 +263,7 @@ def classify_origin_from_name_and_origin(row):
 
 
 def week_start(date_series):
-    return date_series - pd.to_timedelta(date_series.dt.weekday, unit="D")
+    return date_series - pd.to_timedelta(date_series.dt.day_of_week, unit="D")
 
 
 def month_start(date_series):
@@ -426,16 +550,11 @@ def count_hyrox_primary_students(
         np.nan,
     )
 
-    # Último mês completo por box: se o mês final do recorte não chega perto
-    # do fim do mês civil, usa o mês anterior.
-    max_day = (
-        tmp.groupby(["Box", "Mês"])["Data Base"]
-        .max()
-        .rename("max_dia")
-        .reset_index()
+    # Último mês completo: data máxima REAL do recorte >= último dia do mês.
+    data_max_hyrox = pd.Timestamp(tmp["Data Base"].max())
+    monthly_counts["mes_completo"] = monthly_counts["Mês"].map(
+        lambda m: is_complete_month(m, data_max_hyrox)
     )
-    monthly_counts = monthly_counts.merge(max_day, on=["Box", "Mês"], how="left")
-    monthly_counts["mes_completo"] = monthly_counts["max_dia"].dt.day >= 28
 
     summary = (
         monthly_counts.groupby("Box")
@@ -499,6 +618,11 @@ checkins_all["Data Base"] = pd.to_datetime(checkins_all["Data Base"], errors="co
 aulas_all["Data"] = pd.to_datetime(aulas_all["Data"], errors="coerce")
 checkins_all = checkins_all.dropna(subset=["Data Base", "Box"])
 aulas_all = aulas_all.dropna(subset=["Data", "Box"])
+
+# 1b) Agendamentos futuros não são presença
+TODAY = pd.Timestamp(date.today()).normalize()
+checkins_all, future_discarded_by_box = filter_future_checkins(checkins_all, today=TODAY)
+
 checkins_all["Cliente Limpo"] = checkins_all["Cliente"].apply(clean_client_name)
 checkins_all["Origem Grupo"] = checkins_all.apply(
     classify_origin_from_name_and_origin, axis=1
@@ -515,7 +639,21 @@ if "Hora" not in aulas_all.columns:
 if "Ocupacao Pct" not in aulas_all.columns:
     aulas_all["Ocupacao Pct"] = np.nan
 
+DATA_MAX_CHECKINS = checkins_all["Data Base"].max() if not checkins_all.empty else TODAY
+DATA_MAX_AULAS = aulas_all["Data"].max() if not aulas_all.empty else TODAY
+DATA_MAX_REAL = max(
+    pd.Timestamp(DATA_MAX_CHECKINS),
+    pd.Timestamp(DATA_MAX_AULAS),
+    TODAY,  # mês corrente incompleto se ainda estamos nele
+)
+# Para is_complete_month: usar a data máxima observada nos dados (não forçar TODAY
+# para o futuro além dos dados). Mês corrente só completa se data_max >= fim do mês.
+DATA_MAX_FOR_MONTHS = max(pd.Timestamp(DATA_MAX_CHECKINS), pd.Timestamp(DATA_MAX_AULAS))
+
 available_boxes = sorted(checkins_all["Box"].dropna().unique())
+DEFAULT_MINHA_BOX = (
+    "Cachoeirinha" if "Cachoeirinha" in available_boxes else available_boxes[0]
+)
 
 st.sidebar.header("Filtros")
 selected_boxes = st.sidebar.multiselect(
@@ -523,6 +661,22 @@ selected_boxes = st.sidebar.multiselect(
     options=available_boxes,
     default=available_boxes,
     key="franchise_boxes",
+)
+minha_box = st.sidebar.selectbox(
+    "Minha box",
+    options=available_boxes,
+    index=(
+        available_boxes.index(DEFAULT_MINHA_BOX)
+        if DEFAULT_MINHA_BOX in available_boxes
+        else 0
+    ),
+    key="franchise_minha_box",
+)
+include_partial_month = st.sidebar.toggle(
+    "Incluir mês parcial",
+    value=False,
+    help="Desligado: métricas e 'último mês' usam só meses completos. "
+    "Ligado: inclui o mês parcial nos gráficos (tracejado/parcial).",
 )
 active_window_days = st.sidebar.number_input(
     "Janela de aluno ativo (dias)",
@@ -595,6 +749,22 @@ checkins_f = checkins[
 ].copy()
 aulas_f = aulas[(aulas["Data"] >= start_date) & (aulas["Data"] <= end_date)].copy()
 
+# Data máxima real no recorte (após dropar futuros) — base do mês completo
+data_max_real = max(
+    checkins_f["Data Base"].max() if not checkins_f.empty else start_date,
+    aulas_f["Data"].max() if not aulas_f.empty else start_date,
+)
+data_max_real = pd.Timestamp(data_max_real)
+
+def month_is_complete(m) -> bool:
+    return is_complete_month(m, data_max_real)
+
+def filter_months_for_metrics(months_series: pd.Series) -> pd.Series:
+    """Remove mês parcial das métricas, salvo toggle ligado."""
+    if include_partial_month:
+        return months_series
+    return months_series[months_series.map(month_is_complete)]
+
 # Metrics per box
 daily = (
     checkins_f.groupby(["Box", "Dia"])
@@ -612,15 +782,23 @@ daily_stats = (
     .reset_index()
 )
 
-# Média mensal de alunos distintos com check-in no período.
+# Média mensal de alunos distintos — só meses completos (salvo toggle)
 monthly_unique_students = (
     checkins_f.groupby(["Box", "Mês"])["Cliente Limpo"]
     .nunique()
     .rename("alunos_unicos_mes")
     .reset_index()
 )
+monthly_unique_students["mes_completo"] = monthly_unique_students["Mês"].map(
+    month_is_complete
+)
+monthly_unique_for_avg = (
+    monthly_unique_students
+    if include_partial_month
+    else monthly_unique_students[monthly_unique_students["mes_completo"]]
+)
 avg_unique_students = (
-    monthly_unique_students.groupby("Box")
+    monthly_unique_for_avg.groupby("Box")
     .agg(
         media_alunos_unicos_mes=("alunos_unicos_mes", "mean"),
         mediana_alunos_unicos_mes=("alunos_unicos_mes", "median"),
@@ -651,7 +829,21 @@ active = (
     .reset_index()
 )
 
-aulas_weekdays_f = aulas_f[aulas_f["Data"].dt.weekday < 5].copy()
+# 1c) Cobertura de ocupação
+ocup_coverage = occupancy_coverage(aulas_f)
+weak_ocup_boxes = sorted(
+    ocup_coverage.loc[ocup_coverage["cobertura_fraca"], "Box"].tolist()
+) if not ocup_coverage.empty else []
+st.sidebar.subheader("Ocupação")
+exclude_weak_ocup_from_network = st.sidebar.checkbox(
+    "Excluir boxes com cobertura fraca da média de ocupação da rede",
+    value=True,
+    help="Cobertura fraca = <6 meses de dados ou média <5 aulas/dia.",
+)
+if weak_ocup_boxes:
+    st.sidebar.caption("Cobertura fraca: " + ", ".join(weak_ocup_boxes))
+
+aulas_weekdays_f = aulas_f[aulas_f["Data"].dt.day_of_week < 5].copy()
 ocup_stats = (
     aulas_weekdays_f.groupby("Box")
     .agg(
@@ -661,6 +853,17 @@ ocup_stats = (
         media_alunos_aula=("Checkins Aula", "mean"),
     )
     .reset_index()
+)
+ocup_stats = ocup_stats.merge(
+    ocup_coverage[["Box", "cobertura_fraca", "meses_cobertura", "aulas_por_dia_media"]],
+    on="Box",
+    how="left",
+)
+ocup_stats["cobertura_fraca"] = ocup_stats["cobertura_fraca"].fillna(False)
+ocup_for_network = (
+    ocup_stats[~ocup_stats["cobertura_fraca"]]
+    if exclude_weak_ocup_from_network
+    else ocup_stats
 )
 
 retention_rows = []
@@ -673,27 +876,46 @@ for box_name, box_df in checkins.groupby("Box"):
         continue
     monthly = monthly.copy()
     monthly["Box"] = box_name
+    monthly["mes_completo"] = monthly["periodo"].map(month_is_complete)
     retention_series.append(monthly)
     in_period = monthly[
         (monthly["periodo"] >= start_date.to_period("M").to_timestamp())
         & (monthly["periodo"] <= end_date.to_period("M").to_timestamp())
     ]
+    in_period_metrics = (
+        in_period if include_partial_month else in_period[in_period["mes_completo"]]
+    )
+    last_complete = last_complete_month(in_period["periodo"], data_max_real)
+    if last_complete is not None and (in_period["periodo"] == last_complete).any():
+        ret_ultimo = float(
+            in_period.loc[in_period["periodo"] == last_complete, "retencao"].iloc[0]
+        )
+    else:
+        ret_ultimo = np.nan
     retention_rows.append(
         {
             "Box": box_name,
-            "retencao_media": in_period["retencao"].mean() if len(in_period) else np.nan,
-            "retencao_mediana": in_period["retencao"].median() if len(in_period) else np.nan,
-            "retencao_ultimo_mes": (
-                in_period.sort_values("periodo")["retencao"].iloc[-1]
-                if len(in_period)
+            "retencao_media": (
+                in_period_metrics["retencao"].mean()
+                if len(in_period_metrics)
                 else np.nan
             ),
+            "retencao_mediana": (
+                in_period_metrics["retencao"].median()
+                if len(in_period_metrics)
+                else np.nan
+            ),
+            "retencao_ultimo_mes": ret_ultimo,
         }
     )
 
 retention_stats = pd.DataFrame(retention_rows)
 retention_all = (
     pd.concat(retention_series, ignore_index=True) if retention_series else pd.DataFrame()
+)
+LAST_COMPLETE_MONTH = last_complete_month(
+    retention_all["periodo"] if not retention_all.empty else [],
+    data_max_real,
 )
 
 ranking = daily_stats.merge(active, on="Box", how="left")
@@ -739,7 +961,9 @@ with tab_rank:
     )
     c5.metric(
         "Ocupação média rede",
-        format_pct(ranking["ocupacao_media"].mean()),
+        format_pct(ocup_for_network["ocupacao_media"].mean())
+        if not ocup_for_network.empty
+        else "-",
     )
 
     show = ranking.copy()
@@ -754,7 +978,13 @@ with tab_rank:
     )
     show["media_checkins_dia"] = show["media_checkins_dia"].map(format_num)
     show["mediana_checkins_dia"] = show["mediana_checkins_dia"].map(format_num)
-    show["ocupacao_media"] = show["ocupacao_media"].map(format_pct)
+    show["ocupacao_media"] = show.apply(
+        lambda r: (
+            ("⚠️ " if r.get("cobertura_fraca") else "")
+            + format_pct(r["ocupacao_media"])
+        ),
+        axis=1,
+    )
     show["ocupacao_mediana"] = show["ocupacao_mediana"].map(format_pct)
     show["media_alunos_aula"] = show["media_alunos_aula"].map(format_num)
     # Ordem amigável das colunas principais.
@@ -806,7 +1036,8 @@ with tab_ret:
     st.caption(
         "Coorte mês a mês: base = alunos com check-in em M-1; "
         "retidos = interseção com alunos de M. "
-        "A média no ranking é a média dessas taxas no período selecionado."
+        "A média no ranking é a média dessas taxas no período selecionado. "
+        "Por padrão usa só meses **completos**; ligue 'Incluir mês parcial' na sidebar para ver o mês em curso (tracejado)."
     )
     if retention_all.empty:
         st.info("Sem histórico suficiente para calcular retenção.")
@@ -816,24 +1047,54 @@ with tab_ret:
             & (retention_all["periodo"] <= end_date.to_period("M").to_timestamp())
             & (retention_all["Box"].isin(selected_boxes))
         ].copy()
-        network = (
-            ret_f.groupby("periodo")
-            .agg(retencao_media=("retencao", "mean"), retencao_mediana=("retencao", "median"))
-            .reset_index()
-        )
+        if "mes_completo" not in ret_f.columns:
+            ret_f["mes_completo"] = ret_f["periodo"].map(month_is_complete)
 
-        fig = px.line(
-            ret_f,
-            x="periodo",
-            y="retencao",
-            color="Box",
-            markers=True,
+        fig = go.Figure()
+        for box_name, g in ret_f.groupby("Box"):
+            g = g.sort_values("periodo")
+            complete = g[g["mes_completo"]]
+            partial = g[~g["mes_completo"]]
+            if not complete.empty:
+                fig.add_trace(
+                    go.Scatter(
+                        name=box_name,
+                        x=complete["periodo"],
+                        y=complete["retencao"],
+                        mode="lines+markers",
+                        legendgroup=box_name,
+                    )
+                )
+            if include_partial_month and not partial.empty:
+                fig.add_trace(
+                    go.Scatter(
+                        name=f"{box_name} (parcial)",
+                        x=partial["periodo"],
+                        y=partial["retencao"],
+                        mode="lines+markers",
+                        line=dict(dash="dash"),
+                        opacity=0.45,
+                        legendgroup=box_name,
+                        showlegend=True,
+                    )
+                )
+        fig.update_layout(
             title="Evolução da retenção mensal",
+            yaxis_tickformat=".0%",
+            xaxis_title="Mês",
+            yaxis_title="Retenção",
         )
-        fig.update_layout(yaxis_tickformat=".0%", xaxis_title="Mês", yaxis_title="Retenção")
         style_period_line(fig, ret_f["periodo"], kind="month")
         st.plotly_chart(fig, use_container_width=True)
 
+        ret_network_base = (
+            ret_f if include_partial_month else ret_f[ret_f["mes_completo"]]
+        )
+        network = (
+            ret_network_base.groupby("periodo")
+            .agg(retencao_media=("retencao", "mean"), retencao_mediana=("retencao", "median"))
+            .reset_index()
+        )
         fig = go.Figure()
         fig.add_trace(
             go.Scatter(
@@ -860,18 +1121,27 @@ with tab_ret:
         style_period_line(fig, network["periodo"], kind="month")
         st.plotly_chart(fig, use_container_width=True)
 
-        latest_period = ret_f["periodo"].max()
-        latest = ret_f[ret_f["periodo"] == latest_period].sort_values("retencao", ascending=False)
+        highlight_period = LAST_COMPLETE_MONTH
+        if highlight_period is None or not (ret_f["periodo"] == highlight_period).any():
+            highlight_period = (
+                ret_f.loc[ret_f["mes_completo"], "periodo"].max()
+                if ret_f["mes_completo"].any()
+                else ret_f["periodo"].max()
+            )
+        latest = ret_f[ret_f["periodo"] == highlight_period].sort_values(
+            "retencao", ascending=False
+        )
         if not latest.empty:
             top = latest.iloc[0]
             bottom = latest.iloc[-1]
+            label = pd.Timestamp(highlight_period).strftime("%b/%Y")
             c1, c2 = st.columns(2)
             c1.success(
-                f"Melhor retenção no último mês ({latest_period.date()}): "
+                f"Melhor retenção no último mês completo ({label}): "
                 f"**{top['Box']}** — {format_pct(top['retencao'])}"
             )
             c2.error(
-                f"Pior retenção no último mês ({latest_period.date()}): "
+                f"Pior retenção no último mês completo ({label}): "
                 f"**{bottom['Box']}** — {format_pct(bottom['retencao'])}"
             )
 
@@ -933,17 +1203,44 @@ with tab_hours:
     st.header("Horários — dias úteis")
     st.caption("Análise principal: segunda a sexta (sábado, domingo e feriados ficam na seção abaixo).")
 
-    hour_all = aulas_f.dropna(subset=["Hora", "Ocupacao Pct"]).copy()
+    hour_all = aulas_f.dropna(subset=["Hora"]).copy()
     hour_all["Hora"] = hour_all["Hora"].astype(int)
+    # Ocupação principal usa só linhas com %; sábados sintéticos entram depois
     hour_all["DiaNorm"] = hour_all["Data"].dt.normalize()
     holiday_set = brazilian_holiday_dates(
         range(int(hour_all["Data"].dt.year.min()), int(hour_all["Data"].dt.year.max()) + 1)
     ) if not hour_all.empty else set()
     hour_all["is_holiday"] = hour_all["DiaNorm"].isin(holiday_set)
-    hour_all["is_weekend"] = hour_all["Data"].dt.weekday >= 5
+    hour_all["is_weekend"] = hour_all["Data"].dt.day_of_week >= 5
+    hour_all["fonte"] = "ocupacao"
+
+    # 1d) Completa sábados a partir de TREINO DE SÁBADO / HYROX DE SÁBADO nos check-ins
+    sab_synth = synthesize_saturday_classes_from_checkins(checkins_f)
+    if not sab_synth.empty:
+        # Evita duplicar slots já presentes no arquivo de ocupação
+        existing_keys = set(
+            zip(
+                hour_all["Box"].astype(str),
+                hour_all["DiaNorm"].astype(str),
+                hour_all["Hora"].astype(int),
+            )
+        ) if not hour_all.empty else set()
+        sab_synth["DiaNorm"] = sab_synth["Data"].dt.normalize()
+        sab_synth["is_holiday"] = sab_synth["DiaNorm"].isin(holiday_set)
+        sab_synth["is_weekend"] = True
+        sab_synth["fonte"] = "checkins_sabado"
+        keep = [
+            not (str(r.Box), str(r.DiaNorm), int(r.Hora)) in existing_keys
+            for r in sab_synth.itertuples()
+        ]
+        sab_synth = sab_synth.loc[keep]
+        if not sab_synth.empty:
+            hour_all = pd.concat([hour_all, sab_synth], ignore_index=True, sort=False)
 
     hour_base = hour_all[
-        (hour_all["Data"].dt.weekday < 5) & (~hour_all["is_holiday"])
+        (hour_all["Data"].dt.day_of_week < 5)
+        & (~hour_all["is_holiday"])
+        & hour_all["Ocupacao Pct"].notna()
     ].copy()
 
     if hour_base.empty:
@@ -1060,7 +1357,9 @@ with tab_hours:
     st.subheader("Sábado, domingo e feriados")
     st.caption(
         "Visão superficial: ocupação média e volume de aulas. "
-        "Feriados usam uma lista fixa nacional (sem calendário municipal)."
+        "Feriados usam uma lista fixa nacional (sem calendário municipal). "
+        "Sábados também incorporam aulas inferidas de check-ins "
+        "**TREINO DE SÁBADO** / **HYROX DE SÁBADO** quando faltam no arquivo de ocupação."
     )
     weekend_holiday = hour_all[hour_all["is_weekend"] | hour_all["is_holiday"]].copy()
     if weekend_holiday.empty:
@@ -1070,7 +1369,7 @@ with tab_hours:
             weekend_holiday["is_holiday"],
             "Feriado",
             np.where(
-                weekend_holiday["Data"].dt.weekday == 5,
+                weekend_holiday["Data"].dt.day_of_week == 5,
                 "Sábado",
                 "Domingo",
             ),
@@ -1080,7 +1379,11 @@ with tab_hours:
             .agg(
                 ocupacao_media=("Ocupacao Pct", "mean"),
                 media_alunos_aula=("Checkins Aula", "mean"),
-                aulas=("Ocupacao Pct", "count"),
+                aulas=("Box", "size"),
+                aulas_via_checkins=(
+                    "fonte",
+                    lambda s: int((s == "checkins_sabado").sum()) if "fonte" in weekend_holiday.columns else 0,
+                ),
             )
             .reset_index()
         )
@@ -1089,7 +1392,7 @@ with tab_hours:
             .agg(
                 ocupacao_media=("Ocupacao Pct", "mean"),
                 media_alunos_aula=("Checkins Aula", "mean"),
-                aulas=("Ocupacao Pct", "count"),
+                aulas=("Box", "size"),
             )
             .reset_index()
         )
@@ -1107,7 +1410,7 @@ with tab_hours:
             summary_wh.assign(
                 ocupacao_media=lambda d: d["ocupacao_media"].map(format_pct),
                 media_alunos_aula=lambda d: d["media_alunos_aula"].map(format_num),
-            ).sort_values(["tipo", "ocupacao_media"], ascending=[True, False]),
+            ).sort_values(["tipo", "aulas"], ascending=[True, False]),
             use_container_width=True,
             hide_index=True,
         )
@@ -2046,6 +2349,60 @@ with tab_data:
             "checkins_filtrados": len(checkins_f),
             "aulas_filtradas": len(aulas_f),
             "periodo": f"{start_date.date()} → {end_date.date()}",
+            "data_max_real": str(pd.Timestamp(data_max_real).date()),
+            "ultimo_mes_completo": (
+                str(pd.Timestamp(LAST_COMPLETE_MONTH).date())
+                if LAST_COMPLETE_MONTH is not None
+                else None
+            ),
+            "incluir_mes_parcial": include_partial_month,
             "boxes": selected_boxes,
         }
     )
+
+    st.subheader("Check-ins futuros descartados (data > hoje)")
+    st.caption("Agendamentos não contam como presença.")
+    if future_discarded_by_box.empty:
+        st.info("Nenhuma linha futura descartada.")
+    else:
+        disc = future_discarded_by_box.copy()
+        if selected_boxes:
+            disc = disc[disc["Box"].isin(selected_boxes)]
+        st.dataframe(
+            disc.sort_values("linhas_futuras_descartadas", ascending=False),
+            use_container_width=True,
+            hide_index=True,
+        )
+        st.metric(
+            "Total descartado",
+            format_num(disc["linhas_futuras_descartadas"].sum(), 0),
+        )
+
+    st.subheader("Cobertura de ocupação por box")
+    st.caption(
+        "⚠️ Cobertura fraca = menos de 6 meses de dados ou média abaixo de 5 aulas/dia. "
+        "Essas boxes podem ser excluídas da média de ocupação da rede pela sidebar."
+    )
+    if ocup_coverage.empty:
+        st.info("Sem aulas no filtro para calcular cobertura.")
+    else:
+        cov = ocup_coverage.copy()
+        cov["alerta"] = cov["cobertura_fraca"].map(lambda v: "⚠️" if v else "")
+        cov["data_min"] = pd.to_datetime(cov["data_min"]).dt.date.astype(str)
+        cov["data_max"] = pd.to_datetime(cov["data_max"]).dt.date.astype(str)
+        st.dataframe(
+            cov[
+                [
+                    "alerta",
+                    "Box",
+                    "data_min",
+                    "data_max",
+                    "dias_com_aula",
+                    "aulas_total",
+                    "aulas_por_dia_media",
+                    "meses_cobertura",
+                ]
+            ].sort_values(["alerta", "Box"], ascending=[False, True]),
+            use_container_width=True,
+            hide_index=True,
+        )
