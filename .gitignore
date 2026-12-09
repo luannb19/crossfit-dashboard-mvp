@@ -31,6 +31,11 @@ logs
 *.log
 *.csv
 !data/*.csv
+!data/boxes/**/*.csv
+
+# Keep franchise Parquet defaults versioned
+!data/boxes/**/*.parquet
+!data/boxes/manifest.json
 
 # Coverage
 coverage/
@@ -47,3 +52,8 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
