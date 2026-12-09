@@ -237,6 +237,41 @@ def hyrox_go_live_month(box_df: pd.DataFrame, min_monthly_checkins: int = 10):
     return pd.Timestamp(eligible.index.min())
 
 
+def brazilian_holiday_dates(years):
+    """Lista fixa e superficial de feriados nacionais BR (sem biblioteca externa)."""
+    fixed = []
+    for year in years:
+        fixed.extend(
+            [
+                pd.Timestamp(year=year, month=1, day=1),
+                pd.Timestamp(year=year, month=4, day=21),
+                pd.Timestamp(year=year, month=5, day=1),
+                pd.Timestamp(year=year, month=9, day=7),
+                pd.Timestamp(year=year, month=10, day=12),
+                pd.Timestamp(year=year, month=11, day=2),
+                pd.Timestamp(year=year, month=11, day=15),
+                pd.Timestamp(year=year, month=11, day=20),
+                pd.Timestamp(year=year, month=12, day=25),
+            ]
+        )
+    # Datas móveis aproximadas mais comuns no intervalo do dataset.
+    movable = [
+        pd.Timestamp("2024-02-12"),  # Carnaval
+        pd.Timestamp("2024-02-13"),
+        pd.Timestamp("2024-03-29"),  # Sexta Santa
+        pd.Timestamp("2024-05-30"),  # Corpus Christi
+        pd.Timestamp("2025-03-03"),
+        pd.Timestamp("2025-03-04"),
+        pd.Timestamp("2025-04-18"),
+        pd.Timestamp("2025-06-19"),
+        pd.Timestamp("2026-02-16"),
+        pd.Timestamp("2026-02-17"),
+        pd.Timestamp("2026-04-03"),
+        pd.Timestamp("2026-06-04"),
+    ]
+    return set(d.normalize() for d in fixed + movable)
+
+
 def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> pd.DataFrame:
     """Média mensal de alunos com share Hyrox >= threshold.
 
@@ -244,10 +279,15 @@ def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> p
     e depois tiramos a média dos meses. Assim evitamos somar a base
     acumulada de 1–2 anos e parecer que a box tem centenas de alunos Hyrox.
     """
+    empty_cols = [
+        "Box",
+        "alunos_hyrox_primarios",
+        "alunos_hyrox_ultimo_mes",
+        "alunos_box_ultimo_mes",
+        "pct_hyrox_periodo",
+    ]
     if df.empty:
-        return pd.DataFrame(
-            columns=["Box", "alunos_hyrox_primarios", "alunos_hyrox_ultimo_mes"]
-        )
+        return pd.DataFrame(columns=empty_cols)
 
     tmp = df.copy()
     if "Mês" not in tmp.columns:
@@ -268,39 +308,56 @@ def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> p
     primary_month = by_student_month[
         by_student_month["share_hyrox"] >= threshold
     ]
-    monthly_counts = (
+    monthly_hyrox = (
         primary_month.groupby(["Box", "Mês"])["Cliente Limpo"]
         .nunique()
         .rename("alunos_hyrox_mes")
         .reset_index()
     )
-    # Garante meses sem primários entrando como 0 na média.
-    all_months = (
-        tmp.groupby(["Box", "Mês"]).size().reset_index()[["Box", "Mês"]]
+    monthly_total = (
+        tmp.groupby(["Box", "Mês"])["Cliente Limpo"]
+        .nunique()
+        .rename("alunos_box_mes")
+        .reset_index()
     )
-    monthly_counts = all_months.merge(
-        monthly_counts, on=["Box", "Mês"], how="left"
+    monthly_counts = monthly_total.merge(
+        monthly_hyrox, on=["Box", "Mês"], how="left"
     )
     monthly_counts["alunos_hyrox_mes"] = (
         monthly_counts["alunos_hyrox_mes"].fillna(0).astype(int)
     )
+    monthly_counts["pct_hyrox_mes"] = np.where(
+        monthly_counts["alunos_box_mes"] > 0,
+        monthly_counts["alunos_hyrox_mes"] / monthly_counts["alunos_box_mes"],
+        np.nan,
+    )
 
     summary = (
-        monthly_counts.groupby("Box")["alunos_hyrox_mes"]
-        .mean()
-        .rename("alunos_hyrox_primarios")
+        monthly_counts.groupby("Box")
+        .agg(
+            alunos_hyrox_primarios=("alunos_hyrox_mes", "mean"),
+            pct_hyrox_periodo=("pct_hyrox_mes", "mean"),
+        )
         .reset_index()
     )
     last_by_box = (
         monthly_counts.sort_values("Mês")
         .groupby("Box", as_index=False)
-        .tail(1)[["Box", "alunos_hyrox_mes"]]
-        .rename(columns={"alunos_hyrox_mes": "alunos_hyrox_ultimo_mes"})
+        .tail(1)[["Box", "alunos_hyrox_mes", "alunos_box_mes"]]
+        .rename(
+            columns={
+                "alunos_hyrox_mes": "alunos_hyrox_ultimo_mes",
+                "alunos_box_mes": "alunos_box_ultimo_mes",
+            }
+        )
     )
     summary = summary.merge(last_by_box, on="Box", how="left")
     summary["alunos_hyrox_primarios"] = summary["alunos_hyrox_primarios"].round(1)
     summary["alunos_hyrox_ultimo_mes"] = (
         summary["alunos_hyrox_ultimo_mes"].fillna(0).astype(int)
+    )
+    summary["alunos_box_ultimo_mes"] = (
+        summary["alunos_box_ultimo_mes"].fillna(0).astype(int)
     )
     return summary
 
@@ -388,7 +445,8 @@ if not selected_boxes:
 checkins = checkins_all[checkins_all["Box"].isin(selected_boxes)].copy()
 aulas = aulas_all[aulas_all["Box"].isin(selected_boxes)].copy()
 aulas = aulas[aulas["Checkins Aula"] > ignore_classes_with_checkins_lte]
-aulas = aulas[aulas["Data"].dt.weekday != 6]
+# Mantém sábado/domingo em `aulas` para a seção de fim de semana/feriados.
+# Ranking/ocupação operacional usa só dias úteis.
 
 min_date = min(checkins["Data Base"].min(), aulas["Data"].min())
 max_date = max(checkins["Data Base"].max(), aulas["Data"].max())
@@ -476,8 +534,9 @@ active = (
     .reset_index()
 )
 
+aulas_weekdays_f = aulas_f[aulas_f["Data"].dt.weekday < 5].copy()
 ocup_stats = (
-    aulas_f.groupby("Box")
+    aulas_weekdays_f.groupby("Box")
     .agg(
         ocupacao_media=("Ocupacao Pct", "mean"),
         ocupacao_mediana=("Ocupacao Pct", "median"),
@@ -753,98 +812,187 @@ with tab_daily:
     st.plotly_chart(fig, use_container_width=True)
 
 with tab_hours:
-    st.header("Melhores e piores horários")
-    hour_base = aulas_f.dropna(subset=["Hora", "Ocupacao Pct"]).copy()
-    hour_base["Hora"] = hour_base["Hora"].astype(int)
+    st.header("Horários — dias úteis")
+    st.caption("Análise principal: segunda a sexta (sábado, domingo e feriados ficam na seção abaixo).")
 
-    network_slots = (
-        hour_base.groupby(["Dia Semana", "Dia Semana EN", "Hora"])
-        .agg(
-            ocupacao_media=("Ocupacao Pct", "mean"),
-            aulas=("Ocupacao Pct", "count"),
-        )
-        .reset_index()
-    )
-    network_slots = network_slots[network_slots["aulas"] >= 3]
+    hour_all = aulas_f.dropna(subset=["Hora", "Ocupacao Pct"]).copy()
+    hour_all["Hora"] = hour_all["Hora"].astype(int)
+    hour_all["DiaNorm"] = hour_all["Data"].dt.normalize()
+    holiday_set = brazilian_holiday_dates(
+        range(int(hour_all["Data"].dt.year.min()), int(hour_all["Data"].dt.year.max()) + 1)
+    ) if not hour_all.empty else set()
+    hour_all["is_holiday"] = hour_all["DiaNorm"].isin(holiday_set)
+    hour_all["is_weekend"] = hour_all["Data"].dt.weekday >= 5
 
-    pivot = network_slots.pivot(index="Dia Semana", columns="Hora", values="ocupacao_media")
-    ordered_pt = [WEEKDAY_PT[d] for d in WEEKDAY_ORDER if WEEKDAY_PT[d] in pivot.index]
-    pivot = pivot.reindex(ordered_pt)
-    fig = px.imshow(
-        pivot,
-        aspect="auto",
-        text_auto=".0%",
-        title="Heatmap rede — ocupação média por dia e horário",
-    )
-    fig.update_layout(xaxis_title="Hora", yaxis_title="Dia da semana")
-    st.plotly_chart(fig, use_container_width=True)
+    hour_base = hour_all[
+        (hour_all["Data"].dt.weekday < 5) & (~hour_all["is_holiday"])
+    ].copy()
 
-    ranked_slots = network_slots.sort_values("ocupacao_media", ascending=False)
-    best_slots = ranked_slots.head(5).copy()
-    worst_slots = ranked_slots.tail(5).sort_values("ocupacao_media").copy()
-
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("Top 5 melhores horários (rede)")
-        st.dataframe(
-            best_slots.assign(
-                ocupacao_media=lambda d: d["ocupacao_media"].map(format_pct),
-                slot=lambda d: d["Dia Semana"] + " " + d["Hora"].astype(str) + "h",
-            )[["slot", "ocupacao_media", "aulas"]],
-            use_container_width=True,
-            hide_index=True,
-        )
-    with c2:
-        st.subheader("Top 5 piores horários (rede)")
-        st.dataframe(
-            worst_slots.assign(
-                ocupacao_media=lambda d: d["ocupacao_media"].map(format_pct),
-                slot=lambda d: d["Dia Semana"] + " " + d["Hora"].astype(str) + "h",
-            )[["slot", "ocupacao_media", "aulas"]],
-            use_container_width=True,
-            hide_index=True,
-        )
-
-    st.subheader("Quem se destaca nesses horários")
-    box_slots = (
-        hour_base.groupby(["Box", "Dia Semana", "Hora"])
-        .agg(ocupacao_media=("Ocupacao Pct", "mean"), aulas=("Ocupacao Pct", "count"))
-        .reset_index()
-    )
-    box_slots = box_slots[box_slots["aulas"] >= 2]
-    network_lookup = network_slots.set_index(["Dia Semana", "Hora"])["ocupacao_media"]
-
-    def slot_highlights(slots_df, mode="best"):
-        rows = []
-        for _, slot in slots_df.iterrows():
-            subset = box_slots[
-                (box_slots["Dia Semana"] == slot["Dia Semana"])
-                & (box_slots["Hora"] == slot["Hora"])
-            ].copy()
-            if subset.empty:
-                continue
-            net = network_lookup.get((slot["Dia Semana"], slot["Hora"]), np.nan)
-            subset["delta_vs_rede"] = subset["ocupacao_media"] - net
-            subset = subset.sort_values("delta_vs_rede", ascending=(mode != "best"))
-            top = subset.iloc[0]
-            rows.append(
-                {
-                    "slot": f"{slot['Dia Semana']} {int(slot['Hora'])}h",
-                    "ocupacao_rede": format_pct(slot["ocupacao_media"]),
-                    "box_destaque": top["Box"],
-                    "ocupacao_box": format_pct(top["ocupacao_media"]),
-                    "delta_vs_rede": format_pct(top["delta_vs_rede"]),
-                }
+    if hour_base.empty:
+        st.info("Sem aulas de dias úteis no filtro atual.")
+    else:
+        network_slots = (
+            hour_base.groupby(["Dia Semana", "Dia Semana EN", "Hora"])
+            .agg(
+                ocupacao_media=("Ocupacao Pct", "mean"),
+                aulas=("Ocupacao Pct", "count"),
             )
-        return pd.DataFrame(rows)
+            .reset_index()
+        )
+        network_slots = network_slots[network_slots["aulas"] >= 3]
 
-    h1, h2 = st.columns(2)
-    with h1:
-        st.markdown("**Boxes acima da média nos melhores horários**")
-        st.dataframe(slot_highlights(best_slots, "best"), use_container_width=True, hide_index=True)
-    with h2:
-        st.markdown("**Boxes abaixo da média nos piores horários**")
-        st.dataframe(slot_highlights(worst_slots, "worst"), use_container_width=True, hide_index=True)
+        weekday_order_pt = [
+            WEEKDAY_PT[d] for d in WEEKDAY_ORDER if d not in {"Saturday", "Sunday"}
+        ]
+        pivot = network_slots.pivot(
+            index="Dia Semana", columns="Hora", values="ocupacao_media"
+        )
+        pivot = pivot.reindex([d for d in weekday_order_pt if d in pivot.index])
+        fig = px.imshow(
+            pivot,
+            aspect="auto",
+            text_auto=".0%",
+            title="Heatmap rede — ocupação média (seg–sex)",
+        )
+        fig.update_layout(xaxis_title="Hora", yaxis_title="Dia da semana")
+        st.plotly_chart(fig, use_container_width=True)
+
+        ranked_slots = network_slots.sort_values("ocupacao_media", ascending=False)
+        best_slots = ranked_slots.head(5).copy()
+        worst_slots = ranked_slots.tail(5).sort_values("ocupacao_media").copy()
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.subheader("Top 5 melhores horários (rede)")
+            st.dataframe(
+                best_slots.assign(
+                    ocupacao_media=lambda d: d["ocupacao_media"].map(format_pct),
+                    slot=lambda d: d["Dia Semana"] + " " + d["Hora"].astype(str) + "h",
+                )[["slot", "ocupacao_media", "aulas"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+        with c2:
+            st.subheader("Top 5 piores horários (rede)")
+            st.dataframe(
+                worst_slots.assign(
+                    ocupacao_media=lambda d: d["ocupacao_media"].map(format_pct),
+                    slot=lambda d: d["Dia Semana"] + " " + d["Hora"].astype(str) + "h",
+                )[["slot", "ocupacao_media", "aulas"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        st.subheader("Quem se destaca nesses horários")
+        box_slots = (
+            hour_base.groupby(["Box", "Dia Semana", "Hora"])
+            .agg(
+                ocupacao_media=("Ocupacao Pct", "mean"),
+                aulas=("Ocupacao Pct", "count"),
+            )
+            .reset_index()
+        )
+        box_slots = box_slots[box_slots["aulas"] >= 2]
+        network_lookup = network_slots.set_index(["Dia Semana", "Hora"])[
+            "ocupacao_media"
+        ]
+
+        def slot_highlights(slots_df, mode="best"):
+            rows = []
+            for _, slot in slots_df.iterrows():
+                subset = box_slots[
+                    (box_slots["Dia Semana"] == slot["Dia Semana"])
+                    & (box_slots["Hora"] == slot["Hora"])
+                ].copy()
+                if subset.empty:
+                    continue
+                net = network_lookup.get((slot["Dia Semana"], slot["Hora"]), np.nan)
+                subset["delta_vs_rede"] = subset["ocupacao_media"] - net
+                subset = subset.sort_values(
+                    "delta_vs_rede", ascending=(mode != "best")
+                )
+                top = subset.iloc[0]
+                rows.append(
+                    {
+                        "slot": f"{slot['Dia Semana']} {int(slot['Hora'])}h",
+                        "ocupacao_rede": format_pct(slot["ocupacao_media"]),
+                        "box_destaque": top["Box"],
+                        "ocupacao_box": format_pct(top["ocupacao_media"]),
+                        "delta_vs_rede": format_pct(top["delta_vs_rede"]),
+                    }
+                )
+            return pd.DataFrame(rows)
+
+        h1, h2 = st.columns(2)
+        with h1:
+            st.markdown("**Boxes acima da média nos melhores horários**")
+            st.dataframe(
+                slot_highlights(best_slots, "best"),
+                use_container_width=True,
+                hide_index=True,
+            )
+        with h2:
+            st.markdown("**Boxes abaixo da média nos piores horários**")
+            st.dataframe(
+                slot_highlights(worst_slots, "worst"),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    st.subheader("Sábado, domingo e feriados")
+    st.caption(
+        "Visão superficial: ocupação média e volume de aulas. "
+        "Feriados usam uma lista fixa nacional (sem calendário municipal)."
+    )
+    weekend_holiday = hour_all[hour_all["is_weekend"] | hour_all["is_holiday"]].copy()
+    if weekend_holiday.empty:
+        st.info("Sem aulas de sábado/domingo/feriado no filtro.")
+    else:
+        weekend_holiday["tipo"] = np.where(
+            weekend_holiday["is_holiday"],
+            "Feriado",
+            np.where(
+                weekend_holiday["Data"].dt.weekday == 5,
+                "Sábado",
+                "Domingo",
+            ),
+        )
+        summary_wh = (
+            weekend_holiday.groupby(["Box", "tipo"])
+            .agg(
+                ocupacao_media=("Ocupacao Pct", "mean"),
+                media_alunos_aula=("Checkins Aula", "mean"),
+                aulas=("Ocupacao Pct", "count"),
+            )
+            .reset_index()
+        )
+        network_wh = (
+            weekend_holiday.groupby("tipo")
+            .agg(
+                ocupacao_media=("Ocupacao Pct", "mean"),
+                media_alunos_aula=("Checkins Aula", "mean"),
+                aulas=("Ocupacao Pct", "count"),
+            )
+            .reset_index()
+        )
+        st.markdown("**Rede**")
+        st.dataframe(
+            network_wh.assign(
+                ocupacao_media=lambda d: d["ocupacao_media"].map(format_pct),
+                media_alunos_aula=lambda d: d["media_alunos_aula"].map(format_num),
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+        st.markdown("**Por box**")
+        st.dataframe(
+            summary_wh.assign(
+                ocupacao_media=lambda d: d["ocupacao_media"].map(format_pct),
+                media_alunos_aula=lambda d: d["media_alunos_aula"].map(format_num),
+            ).sort_values(["tipo", "ocupacao_media"], ascending=[True, False]),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 with tab_hyrox:
     st.header("Hyrox")
@@ -960,8 +1108,10 @@ with tab_hyrox:
         st.subheader("Comparativo Hyrox vs CrossFit")
         st.caption(
             "Mesma coorte M-1 → M. CrossFit = programas core (CrossFit / Cross / Cross Light / Kids). "
-            "Aluno Hyrox primário = em cada mês, ≥60% dos check-ins da pessoa foram Hyrox; "
-            "a coluna mostra a **média mensal** desses alunos (não o acumulado do período)."
+            "Aluno Hyrox primário = em cada mês, ≥60% dos check-ins da pessoa foram Hyrox. "
+            "`alunos_hyrox_primarios` = média mensal; "
+            "`alunos_box_ultimo_mes` = alunos distintos da box no último mês do filtro; "
+            "`pct_hyrox_periodo` = média mensal de (Hyrox primários / alunos da box)."
         )
         if not hyrox_program_series or not crossfit_program_series:
             st.info("Sem dados suficientes para comparar Hyrox vs CrossFit.")
@@ -1007,6 +1157,10 @@ with tab_hyrox:
             compare["alunos_hyrox_ultimo_mes"] = (
                 compare["alunos_hyrox_ultimo_mes"].fillna(0).astype(int)
             )
+            compare["alunos_box_ultimo_mes"] = (
+                compare["alunos_box_ultimo_mes"].fillna(0).astype(int)
+            )
+            compare["pct_hyrox_periodo"] = compare["pct_hyrox_periodo"].fillna(np.nan)
 
             compare = compare.sort_values("delta_hyrox_vs_cross", ascending=False)
 
@@ -1025,14 +1179,19 @@ with tab_hyrox:
                         alunos_hyrox_primarios=lambda d: d[
                             "alunos_hyrox_primarios"
                         ].map(lambda v: format_num(v, 1)),
+                        pct_hyrox_periodo=lambda d: d["pct_hyrox_periodo"].map(
+                            format_pct
+                        ),
                     )[
                         [
                             "Box",
                             "retencao_hyrox",
                             "retencao_crossfit",
                             "delta_hyrox_vs_cross",
-                            "alunos_hyrox_primarios",
                             "alunos_hyrox_ultimo_mes",
+                            "alunos_box_ultimo_mes",
+                            "pct_hyrox_periodo",
+                            "alunos_hyrox_primarios",
                         ]
                     ],
                     use_container_width=True,
