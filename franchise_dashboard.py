@@ -270,8 +270,74 @@ def month_start(date_series):
     return date_series.dt.to_period("M").dt.to_timestamp()
 
 
+COLOR_MINHA_BOX = "#C45C26"
+COLOR_REDE = "#1F4E79"
+COLOR_OTHER = "#B0B0B0"
+COLOR_GRID = "#EEEEEE"
+
+FRANCHISE_PLOTLY_TEMPLATE = go.layout.Template(
+    layout=go.Layout(
+        font=dict(family="Inter, Helvetica, Arial, sans-serif", size=13, color="#222222"),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        title=dict(x=0, xanchor="left", font=dict(size=16)),
+        hovermode="x unified",
+        margin=dict(l=40, r=20, t=50, b=40),
+        xaxis=dict(
+            showgrid=True,
+            gridcolor=COLOR_GRID,
+            zeroline=False,
+            showline=False,
+        ),
+        yaxis=dict(
+            showgrid=True,
+            gridcolor=COLOR_GRID,
+            zeroline=False,
+            showline=False,
+        ),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+    )
+)
+
+
+def apply_franchise_plotly_theme(fig):
+    fig.update_layout(template=FRANCHISE_PLOTLY_TEMPLATE)
+    return fig
+
+
+def style_box_traces(fig, minha_box: str, rede_trace_names=None):
+    """Destaca Minha box; demais traces em cinza claro. Linhas de rede ficam tracejadas."""
+    rede_trace_names = set(rede_trace_names or {"Média rede", "Mediana rede", "Rede"})
+    for tr in fig.data:
+        name = str(getattr(tr, "name", "") or "")
+        if name == minha_box or name.startswith(f"{minha_box} ") or name.startswith(
+            f"{minha_box} ("
+        ):
+            fig.update_traces(
+                selector=dict(name=tr.name),
+                line=dict(color=COLOR_MINHA_BOX, width=3.5),
+                marker=dict(color=COLOR_MINHA_BOX),
+                opacity=1.0,
+            )
+        elif name in rede_trace_names or "rede" in name.lower() or name == "Média rede":
+            fig.update_traces(
+                selector=dict(name=tr.name),
+                line=dict(color=COLOR_REDE, width=2.5, dash="dash"),
+                opacity=1.0,
+            )
+        else:
+            fig.update_traces(
+                selector=dict(name=tr.name),
+                line=dict(color=COLOR_OTHER, width=1.2),
+                marker=dict(color=COLOR_OTHER),
+                opacity=0.35,
+            )
+    return fig
+
+
 def style_period_line(fig, periods, kind="month"):
     periods = pd.to_datetime(pd.Series(periods), errors="coerce").dropna().sort_values()
+    apply_franchise_plotly_theme(fig)
     if periods.empty:
         return fig
     if kind == "month":
@@ -365,6 +431,61 @@ def retention_monthly_cohort(df):
                 "retencao": rate,
             }
         )
+    return pd.DataFrame(rows)
+
+
+def retention_by_hyrox_exposure(df: pd.DataFrame) -> pd.DataFrame:
+    """Retenção NA BOX em M+1, separando quem fez Hyrox em M (>=1 check-in) vs quem não fez.
+
+    Ambos os grupos são medidos pela volta à box em qualquer modalidade.
+    """
+    if df.empty or "Programa" not in df.columns:
+        return pd.DataFrame(
+            columns=[
+                "Box",
+                "periodo",
+                "grupo",
+                "alunos_base",
+                "alunos_retidos",
+                "retencao",
+            ]
+        )
+    tmp = df.copy()
+    if "Mês" not in tmp.columns:
+        tmp["Mês"] = month_start(pd.to_datetime(tmp["Data Base"], errors="coerce"))
+    tmp["is_hyrox"] = tmp["Programa"].map(is_hyrox_program)
+
+    student_month = (
+        tmp.groupby(["Box", "Mês", "Cliente Limpo"], as_index=False)
+        .agg(fez_hyrox=("is_hyrox", "max"))
+    )
+    rows = []
+    for box_name, box_sm in student_month.groupby("Box"):
+        periods = sorted(box_sm["Mês"].dropna().unique())
+        for period in periods:
+            next_period = (pd.Timestamp(period) + pd.DateOffset(months=1)).to_period(
+                "M"
+            ).to_timestamp()
+            cur = box_sm[box_sm["Mês"] == period]
+            nxt = box_sm[box_sm["Mês"] == next_period]
+            if cur.empty or nxt.empty:
+                continue
+            next_students = set(nxt["Cliente Limpo"])
+            for fez, label in [(True, "Fez Hyrox"), (False, "Não fez Hyrox")]:
+                base = set(cur.loc[cur["fez_hyrox"] == fez, "Cliente Limpo"])
+                if not base:
+                    continue
+                retained = base & next_students
+                rows.append(
+                    {
+                        "Box": box_name,
+                        "periodo": period,
+                        "grupo": label,
+                        "alunos_base": len(base),
+                        "alunos_retidos": len(retained),
+                        "retencao": len(retained) / len(base),
+                    }
+                )
     return pd.DataFrame(rows)
 
 
@@ -924,8 +1045,19 @@ ranking = ranking.merge(ocup_stats, on="Box", how="left")
 ranking = ranking.merge(retention_stats, on="Box", how="left")
 ranking = ranking.sort_values("retencao_media", ascending=False)
 
-tab_rank, tab_ret, tab_daily, tab_hours, tab_hyrox, tab_pass, tab_extras, tab_data = st.tabs(
+(
+    tab_minha,
+    tab_rank,
+    tab_ret,
+    tab_daily,
+    tab_hours,
+    tab_hyrox,
+    tab_pass,
+    tab_extras,
+    tab_data,
+) = st.tabs(
     [
+        "Minha box",
         "Ranking",
         "Retenção",
         "Check-ins / dia",
@@ -936,6 +1068,215 @@ tab_rank, tab_ret, tab_daily, tab_hours, tab_hyrox, tab_pass, tab_extras, tab_da
         "Dados",
     ]
 )
+
+with tab_minha:
+    st.header(f"Minha box — {minha_box}")
+    st.caption(
+        "KPIs com delta vs média da rede (boxes selecionadas), posição no ranking, "
+        "retenção vs faixa P25–P75 e horários vs rede."
+    )
+    my = ranking[ranking["Box"] == minha_box]
+    if my.empty:
+        st.warning("Selecione sua box também no filtro de Boxes da sidebar.")
+    else:
+        my_row = my.iloc[0]
+        net_ret = ranking["retencao_media"].mean()
+        net_alunos = ranking["media_alunos_unicos_mes"].mean()
+        net_checkins = ranking["media_checkins_dia"].mean()
+        net_ocup = (
+            ocup_for_network["ocupacao_media"].mean()
+            if not ocup_for_network.empty
+            else ranking["ocupacao_media"].mean()
+        )
+
+        def rank_pos(col, ascending=False):
+            ordered = ranking.sort_values(col, ascending=ascending)["Box"].tolist()
+            return ordered.index(minha_box) + 1 if minha_box in ordered else None
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(
+            "Retenção média",
+            format_pct(my_row["retencao_media"]),
+            delta=(
+                f"{(my_row['retencao_media'] - net_ret) * 100:.1f} pp vs rede"
+                if pd.notna(my_row["retencao_media"]) and pd.notna(net_ret)
+                else None
+            ),
+        )
+        k2.metric(
+            "Alunos únicos/mês",
+            format_num(my_row["media_alunos_unicos_mes"], 0),
+            delta=(
+                format_num(my_row["media_alunos_unicos_mes"] - net_alunos, 0) + " vs rede"
+                if pd.notna(my_row["media_alunos_unicos_mes"]) and pd.notna(net_alunos)
+                else None
+            ),
+        )
+        k3.metric(
+            "Check-ins/dia",
+            format_num(my_row["media_checkins_dia"], 1),
+            delta=(
+                format_num(my_row["media_checkins_dia"] - net_checkins, 1) + " vs rede"
+                if pd.notna(my_row["media_checkins_dia"]) and pd.notna(net_checkins)
+                else None
+            ),
+        )
+        k4.metric(
+            "Ocupação média",
+            format_pct(my_row["ocupacao_media"]),
+            delta=(
+                f"{(my_row['ocupacao_media'] - net_ocup) * 100:.1f} pp vs rede"
+                if pd.notna(my_row["ocupacao_media"]) and pd.notna(net_ocup)
+                else None
+            ),
+        )
+
+        st.markdown(
+            f"Posições no ranking (1 = melhor): "
+            f"retenção **{rank_pos('retencao_media')}**/ {len(ranking)}, "
+            f"alunos **{rank_pos('media_alunos_unicos_mes')}**/ {len(ranking)}, "
+            f"check-ins/dia **{rank_pos('media_checkins_dia')}**/ {len(ranking)}, "
+            f"ocupação **{rank_pos('ocupacao_media')}**/ {len(ranking)}."
+        )
+
+        with st.container(border=True):
+            st.subheader("Retenção mensal vs rede (P25–P75)")
+            if retention_all.empty:
+                st.info("Sem retenção para comparar.")
+            else:
+                ret_my = retention_all[
+                    (retention_all["Box"] == minha_box)
+                    & (retention_all["periodo"] >= start_date.to_period("M").to_timestamp())
+                    & (retention_all["periodo"] <= end_date.to_period("M").to_timestamp())
+                ].copy()
+                ret_net = retention_all[
+                    (retention_all["Box"].isin(selected_boxes))
+                    & (retention_all["periodo"] >= start_date.to_period("M").to_timestamp())
+                    & (retention_all["periodo"] <= end_date.to_period("M").to_timestamp())
+                ].copy()
+                if "mes_completo" in ret_my.columns and not include_partial_month:
+                    ret_my = ret_my[ret_my["mes_completo"]]
+                if "mes_completo" in ret_net.columns and not include_partial_month:
+                    ret_net = ret_net[ret_net["mes_completo"]]
+                band = (
+                    ret_net.groupby("periodo")["retencao"]
+                    .agg(
+                        p25=lambda s: s.quantile(0.25),
+                        p75=lambda s: s.quantile(0.75),
+                        media="mean",
+                    )
+                    .reset_index()
+                )
+                fig = go.Figure()
+                if not band.empty:
+                    fig.add_trace(
+                        go.Scatter(
+                            name="P75 rede",
+                            x=band["periodo"],
+                            y=band["p75"],
+                            mode="lines",
+                            line=dict(width=0),
+                            showlegend=False,
+                        )
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            name="Faixa P25–P75",
+                            x=band["periodo"],
+                            y=band["p25"],
+                            mode="lines",
+                            line=dict(width=0),
+                            fill="tonexty",
+                            fillcolor="rgba(31,78,121,0.15)",
+                        )
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            name="Média rede",
+                            x=band["periodo"],
+                            y=band["media"],
+                            mode="lines",
+                            line=dict(color=COLOR_REDE, dash="dash", width=2),
+                        )
+                    )
+                if not ret_my.empty:
+                    fig.add_trace(
+                        go.Scatter(
+                            name=minha_box,
+                            x=ret_my["periodo"],
+                            y=ret_my["retencao"],
+                            mode="lines+markers",
+                            line=dict(color=COLOR_MINHA_BOX, width=3.5),
+                        )
+                    )
+                fig.update_layout(
+                    title="Retenção mensal",
+                    yaxis_tickformat=".0%",
+                    yaxis_title="Retenção",
+                    xaxis_title="Mês",
+                )
+                apply_franchise_plotly_theme(fig)
+                style_period_line(fig, band["periodo"] if not band.empty else ret_my["periodo"], kind="month")
+                st.plotly_chart(fig, use_container_width=True)
+                st.caption("Linha forte = Minha box; tracejado = média da rede; faixa = P25–P75.")
+
+        with st.container(border=True):
+            st.subheader("Check-ins semanais — ano contra ano")
+            my_check = checkins_f[checkins_f["Box"] == minha_box].copy()
+            if my_check.empty:
+                st.info("Sem check-ins no período.")
+            else:
+                my_check["ano"] = my_check["Data Base"].dt.year
+                my_check["semana_ano"] = my_check["Data Base"].dt.isocalendar().week.astype(int)
+                weekly_yoy = (
+                    my_check.groupby(["ano", "semana_ano"])
+                    .size()
+                    .rename("checkins")
+                    .reset_index()
+                )
+                fig = px.line(
+                    weekly_yoy,
+                    x="semana_ano",
+                    y="checkins",
+                    color="ano",
+                    markers=True,
+                    title=f"Check-ins por semana do ano — {minha_box}",
+                )
+                apply_franchise_plotly_theme(fig)
+                st.plotly_chart(fig, use_container_width=True)
+
+        with st.container(border=True):
+            st.subheader("Horários — ocupação da box vs rede")
+            aulas_my = aulas_weekdays_f[
+                (aulas_weekdays_f["Box"] == minha_box) & aulas_weekdays_f["Ocupacao Pct"].notna()
+            ]
+            if aulas_my.empty:
+                st.info("Sem aulas de dias úteis com ocupação para a box.")
+            else:
+                my_slots = (
+                    aulas_my.groupby(["Dia Semana", "Hora"])
+                    .agg(ocupacao_box=("Ocupacao Pct", "mean"), aulas_box=("Ocupacao Pct", "count"))
+                    .reset_index()
+                )
+                net_slots = (
+                    aulas_weekdays_f.dropna(subset=["Ocupacao Pct"])
+                    .groupby(["Dia Semana", "Hora"])
+                    .agg(ocupacao_rede=("Ocupacao Pct", "mean"), aulas_rede=("Ocupacao Pct", "count"))
+                    .reset_index()
+                )
+                slots = my_slots.merge(net_slots, on=["Dia Semana", "Hora"], how="left")
+                slots["delta"] = slots["ocupacao_box"] - slots["ocupacao_rede"]
+                slots = slots.sort_values("delta", ascending=False)
+                st.dataframe(
+                    slots.assign(
+                        ocupacao_box=lambda d: d["ocupacao_box"].map(format_pct),
+                        ocupacao_rede=lambda d: d["ocupacao_rede"].map(format_pct),
+                        delta=lambda d: d["delta"].map(format_pct),
+                        slot=lambda d: d["Dia Semana"] + " " + d["Hora"].astype(int).astype(str) + "h",
+                    )[["slot", "ocupacao_box", "ocupacao_rede", "delta", "aulas_box"]],
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
 with tab_rank:
     st.header("Ranking de boxes")
@@ -967,183 +1308,356 @@ with tab_rank:
     )
 
     show = ranking.copy()
-    show["retencao_media"] = show["retencao_media"].map(format_pct)
-    show["retencao_mediana"] = show["retencao_mediana"].map(format_pct)
-    show["retencao_ultimo_mes"] = show["retencao_ultimo_mes"].map(format_pct)
-    show["media_alunos_unicos_mes"] = show["media_alunos_unicos_mes"].map(
-        lambda v: format_num(v, 0)
+    if "cobertura_fraca" in show.columns:
+        show["Box"] = show.apply(
+            lambda r: f"⚠️ {r['Box']}" if r.get("cobertura_fraca") else r["Box"],
+            axis=1,
+        )
+    show = show.rename(
+        columns={
+            "retencao_media": "Retenção média",
+            "retencao_mediana": "Retenção mediana",
+            "retencao_ultimo_mes": "Retenção último mês",
+            "media_alunos_unicos_mes": "Alunos únicos/mês (média)",
+            "mediana_alunos_unicos_mes": "Alunos únicos/mês (mediana)",
+            "alunos_unicos_periodo": "Alunos únicos no período",
+            "alunos_ativos": "Alunos ativos",
+            "media_checkins_dia": "Check-ins/dia (média)",
+            "mediana_checkins_dia": "Check-ins/dia (mediana)",
+            "ocupacao_media": "Ocupação média",
+            "ocupacao_mediana": "Ocupação mediana",
+            "media_alunos_aula": "Alunos/aula (média)",
+            "aulas": "Aulas",
+            "dias_com_checkin": "Dias com check-in",
+            "total_checkins": "Total check-ins",
+        }
     )
-    show["mediana_alunos_unicos_mes"] = show["mediana_alunos_unicos_mes"].map(
-        lambda v: format_num(v, 0)
-    )
-    show["media_checkins_dia"] = show["media_checkins_dia"].map(format_num)
-    show["mediana_checkins_dia"] = show["mediana_checkins_dia"].map(format_num)
-    show["ocupacao_media"] = show.apply(
-        lambda r: (
-            ("⚠️ " if r.get("cobertura_fraca") else "")
-            + format_pct(r["ocupacao_media"])
-        ),
-        axis=1,
-    )
-    show["ocupacao_mediana"] = show["ocupacao_mediana"].map(format_pct)
-    show["media_alunos_aula"] = show["media_alunos_aula"].map(format_num)
-    # Ordem amigável das colunas principais.
     preferred_cols = [
         "Box",
-        "retencao_media",
-        "retencao_mediana",
-        "retencao_ultimo_mes",
-        "media_alunos_unicos_mes",
-        "mediana_alunos_unicos_mes",
-        "alunos_unicos_periodo",
-        "alunos_ativos",
-        "media_checkins_dia",
-        "mediana_checkins_dia",
-        "ocupacao_media",
-        "ocupacao_mediana",
-        "media_alunos_aula",
-        "aulas",
-        "dias_com_checkin",
-        "total_checkins",
+        "Retenção média",
+        "Retenção mediana",
+        "Retenção último mês",
+        "Alunos únicos/mês (média)",
+        "Alunos únicos/mês (mediana)",
+        "Alunos únicos no período",
+        "Alunos ativos",
+        "Check-ins/dia (média)",
+        "Check-ins/dia (mediana)",
+        "Ocupação média",
+        "Ocupação mediana",
+        "Alunos/aula (média)",
+        "Aulas",
+        "Dias com check-in",
+        "Total check-ins",
     ]
     show = show[[c for c in preferred_cols if c in show.columns]]
-    st.dataframe(show, use_container_width=True, hide_index=True)
+    st.dataframe(
+        show,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Retenção média": st.column_config.ProgressColumn(
+                "Retenção média", min_value=0.0, max_value=1.0, format="percent"
+            ),
+            "Retenção mediana": st.column_config.ProgressColumn(
+                "Retenção mediana", min_value=0.0, max_value=1.0, format="percent"
+            ),
+            "Retenção último mês": st.column_config.ProgressColumn(
+                "Retenção último mês", min_value=0.0, max_value=1.0, format="percent"
+            ),
+            "Ocupação média": st.column_config.ProgressColumn(
+                "Ocupação média", min_value=0.0, max_value=1.0, format="percent"
+            ),
+            "Ocupação mediana": st.column_config.ProgressColumn(
+                "Ocupação mediana", min_value=0.0, max_value=1.0, format="percent"
+            ),
+        },
+    )
+
+    def ranked_bar(df, value_col, title, is_pct=False):
+        plot_df = df.sort_values(value_col, ascending=True).copy()
+        colors = [
+            COLOR_MINHA_BOX if b == minha_box else COLOR_OTHER for b in plot_df["Box"]
+        ]
+        fig = go.Figure(
+            go.Bar(
+                x=plot_df[value_col],
+                y=plot_df["Box"],
+                orientation="h",
+                marker_color=colors,
+                text=[
+                    format_pct(v) if is_pct else format_num(v, 1)
+                    for v in plot_df[value_col]
+                ],
+                textposition="outside",
+            )
+        )
+        net_val = (
+            ocup_for_network[value_col].mean()
+            if value_col.startswith("ocupacao") and not ocup_for_network.empty
+            else plot_df[value_col].mean()
+        )
+        fig.add_vline(
+            x=net_val,
+            line_dash="dash",
+            line_color=COLOR_REDE,
+            annotation_text="média rede",
+        )
+        fig.update_layout(
+            title=title,
+            xaxis_title="",
+            yaxis_title="",
+            xaxis_tickformat=".0%" if is_pct else None,
+        )
+        apply_franchise_plotly_theme(fig)
+        return fig
 
     col1, col2 = st.columns(2)
     with col1:
-        fig = px.bar(
-            ranking.sort_values("retencao_media", ascending=True),
-            x="retencao_media",
-            y="Box",
-            orientation="h",
-            title="Retenção média no período",
+        st.plotly_chart(
+            ranked_bar(ranking, "retencao_media", "Retenção média no período", True),
+            use_container_width=True,
         )
-        fig.update_layout(xaxis_tickformat=".0%", xaxis_title="Retenção", yaxis_title="")
-        st.plotly_chart(fig, use_container_width=True)
+        st.caption("Barra destacada = Minha box; linha tracejada = média da rede.")
     with col2:
-        fig = px.bar(
-            ranking.sort_values("media_checkins_dia", ascending=True),
-            x="media_checkins_dia",
-            y="Box",
-            orientation="h",
-            title="Média de check-ins por dia",
+        st.plotly_chart(
+            ranked_bar(ranking, "media_checkins_dia", "Média de check-ins por dia"),
+            use_container_width=True,
         )
-        fig.update_layout(xaxis_title="Check-ins/dia", yaxis_title="")
-        st.plotly_chart(fig, use_container_width=True)
 
 with tab_ret:
     st.header("Retenção mensal por box")
     st.caption(
-        "Coorte mês a mês: base = alunos com check-in em M-1; "
-        "retidos = interseção com alunos de M. "
-        "A média no ranking é a média dessas taxas no período selecionado. "
-        "Por padrão usa só meses **completos**; ligue 'Incluir mês parcial' na sidebar para ver o mês em curso (tracejado)."
+        "Coorte mês a mês **separada por tipo de aluno**: Contrato Box vs Pass (Gympass + Total Pass). "
+        "Base = alunos do canal em M-1; retidos = interseção com o mesmo canal em M. "
+        "Por padrão usa só meses **completos**."
     )
-    if retention_all.empty:
-        st.info("Sem histórico suficiente para calcular retenção.")
+
+    PASS_ORIGINS_RET = {"Gympass", "Total Pass"}
+    period_lo = start_date.to_period("M").to_timestamp()
+    period_hi = end_date.to_period("M").to_timestamp()
+
+    def build_channel_retention(origin_filter, canal_label):
+        rows = []
+        series = []
+        for box_name, box_df in checkins.groupby("Box"):
+            if box_name not in selected_boxes:
+                continue
+            subset = box_df[box_df["Origem Grupo"].isin(origin_filter)].copy()
+            if subset.empty:
+                continue
+            monthly = retention_monthly_cohort(subset)
+            if monthly.empty:
+                continue
+            monthly = monthly.copy()
+            monthly["Box"] = box_name
+            monthly["canal"] = canal_label
+            monthly["mes_completo"] = monthly["periodo"].map(month_is_complete)
+            series.append(monthly)
+            in_period = monthly[
+                (monthly["periodo"] >= period_lo) & (monthly["periodo"] <= period_hi)
+            ]
+            metrics = (
+                in_period if include_partial_month else in_period[in_period["mes_completo"]]
+            )
+            last_c = last_complete_month(in_period["periodo"], data_max_real)
+            ret_ultimo = np.nan
+            if last_c is not None and (in_period["periodo"] == last_c).any():
+                ret_ultimo = float(
+                    in_period.loc[in_period["periodo"] == last_c, "retencao"].iloc[0]
+                )
+            rows.append(
+                {
+                    "Box": box_name,
+                    "canal": canal_label,
+                    "retencao_media": metrics["retencao"].mean() if len(metrics) else np.nan,
+                    "retencao_mediana": metrics["retencao"].median() if len(metrics) else np.nan,
+                    "retencao_ultimo_mes": ret_ultimo,
+                }
+            )
+        return pd.DataFrame(rows), (
+            pd.concat(series, ignore_index=True) if series else pd.DataFrame()
+        )
+
+    ret_contrato_stats, ret_contrato_series = build_channel_retention(
+        {"Contrato Box"}, "Contrato"
+    )
+    ret_pass_stats, ret_pass_series = build_channel_retention(PASS_ORIGINS_RET, "Pass")
+    ret_channel_stats = pd.concat(
+        [ret_contrato_stats, ret_pass_stats], ignore_index=True
+    )
+    ret_channel_all = pd.concat(
+        [ret_contrato_series, ret_pass_series], ignore_index=True
+    )
+
+    if ret_channel_all.empty:
+        st.info("Sem histórico suficiente para calcular retenção por canal.")
     else:
-        ret_f = retention_all[
-            (retention_all["periodo"] >= start_date.to_period("M").to_timestamp())
-            & (retention_all["periodo"] <= end_date.to_period("M").to_timestamp())
-            & (retention_all["Box"].isin(selected_boxes))
+        ret_f = ret_channel_all[
+            (ret_channel_all["periodo"] >= period_lo)
+            & (ret_channel_all["periodo"] <= period_hi)
         ].copy()
-        if "mes_completo" not in ret_f.columns:
-            ret_f["mes_completo"] = ret_f["periodo"].map(month_is_complete)
 
-        fig = go.Figure()
-        for box_name, g in ret_f.groupby("Box"):
-            g = g.sort_values("periodo")
-            complete = g[g["mes_completo"]]
-            partial = g[~g["mes_completo"]]
-            if not complete.empty:
-                fig.add_trace(
-                    go.Scatter(
-                        name=box_name,
-                        x=complete["periodo"],
-                        y=complete["retencao"],
-                        mode="lines+markers",
-                        legendgroup=box_name,
-                    )
+        canal_focus = st.radio(
+            "Canal",
+            options=["Contrato", "Pass", "Comparar ambos"],
+            horizontal=True,
+            key="retencao_canal_focus",
+        )
+
+        if canal_focus == "Comparar ambos":
+            network_both = (
+                (
+                    ret_f if include_partial_month else ret_f[ret_f["mes_completo"]]
                 )
-            if include_partial_month and not partial.empty:
-                fig.add_trace(
-                    go.Scatter(
-                        name=f"{box_name} (parcial)",
-                        x=partial["periodo"],
-                        y=partial["retencao"],
-                        mode="lines+markers",
-                        line=dict(dash="dash"),
-                        opacity=0.45,
-                        legendgroup=box_name,
-                        showlegend=True,
-                    )
+                .groupby(["periodo", "canal"])
+                .agg(retencao_media=("retencao", "mean"))
+                .reset_index()
+            )
+            fig = px.line(
+                network_both,
+                x="periodo",
+                y="retencao_media",
+                color="canal",
+                markers=True,
+                title="Rede — retenção média Contrato vs Pass",
+            )
+            fig.update_layout(
+                yaxis_tickformat=".0%", xaxis_title="Mês", yaxis_title="Retenção"
+            )
+            style_period_line(fig, network_both["periodo"], kind="month")
+            st.plotly_chart(fig, use_container_width=True)
+
+            compare_box = (
+                ret_channel_stats.pivot_table(
+                    index="Box", columns="canal", values="retencao_media"
                 )
-        fig.update_layout(
-            title="Evolução da retenção mensal",
-            yaxis_tickformat=".0%",
-            xaxis_title="Mês",
-            yaxis_title="Retenção",
-        )
-        style_period_line(fig, ret_f["periodo"], kind="month")
-        st.plotly_chart(fig, use_container_width=True)
+                .reset_index()
+            )
+            if "Contrato" in compare_box.columns and "Pass" in compare_box.columns:
+                compare_box["delta_pass_vs_contrato"] = (
+                    compare_box["Pass"] - compare_box["Contrato"]
+                )
+            show_cmp = compare_box.copy()
+            for col in show_cmp.columns:
+                if col != "Box":
+                    show_cmp[col] = show_cmp[col].map(format_pct)
+            st.dataframe(show_cmp, use_container_width=True, hide_index=True)
+        else:
+            ret_f_c = ret_f[ret_f["canal"] == canal_focus].copy()
+            fig = go.Figure()
+            for box_name, g in ret_f_c.groupby("Box"):
+                g = g.sort_values("periodo")
+                complete = g[g["mes_completo"]]
+                partial = g[~g["mes_completo"]]
+                if not complete.empty:
+                    fig.add_trace(
+                        go.Scatter(
+                            name=box_name,
+                            x=complete["periodo"],
+                            y=complete["retencao"],
+                            mode="lines+markers",
+                            legendgroup=box_name,
+                        )
+                    )
+                if include_partial_month and not partial.empty:
+                    fig.add_trace(
+                        go.Scatter(
+                            name=f"{box_name} (parcial)",
+                            x=partial["periodo"],
+                            y=partial["retencao"],
+                            mode="lines+markers",
+                            line=dict(dash="dash"),
+                            opacity=0.45,
+                            legendgroup=box_name,
+                            showlegend=True,
+                        )
+                    )
+            fig.update_layout(
+                title=f"Evolução da retenção mensal — {canal_focus}",
+                yaxis_tickformat=".0%",
+                xaxis_title="Mês",
+                yaxis_title="Retenção",
+            )
+            style_period_line(fig, ret_f_c["periodo"], kind="month")
+            style_box_traces(fig, minha_box)
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption("Linha forte = Minha box; demais boxes em cinza.")
 
-        ret_network_base = (
-            ret_f if include_partial_month else ret_f[ret_f["mes_completo"]]
-        )
-        network = (
-            ret_network_base.groupby("periodo")
-            .agg(retencao_media=("retencao", "mean"), retencao_mediana=("retencao", "median"))
-            .reset_index()
-        )
-        fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=network["periodo"],
-                y=network["retencao_media"],
-                mode="lines+markers",
-                name="Média rede",
+            ret_network_base = (
+                ret_f_c if include_partial_month else ret_f_c[ret_f_c["mes_completo"]]
             )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=network["periodo"],
-                y=network["retencao_mediana"],
-                mode="lines+markers",
-                name="Mediana rede",
+            network = (
+                ret_network_base.groupby("periodo")
+                .agg(
+                    retencao_media=("retencao", "mean"),
+                    retencao_mediana=("retencao", "median"),
+                )
+                .reset_index()
             )
-        )
-        fig.update_layout(
-            title="Rede — média e mediana de retenção",
-            yaxis_tickformat=".0%",
-            xaxis_title="Mês",
-            yaxis_title="Retenção",
-        )
-        style_period_line(fig, network["periodo"], kind="month")
-        st.plotly_chart(fig, use_container_width=True)
+            fig = go.Figure()
+            fig.add_trace(
+                go.Scatter(
+                    x=network["periodo"],
+                    y=network["retencao_media"],
+                    mode="lines+markers",
+                    name="Média rede",
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=network["periodo"],
+                    y=network["retencao_mediana"],
+                    mode="lines+markers",
+                    name="Mediana rede",
+                )
+            )
+            fig.update_layout(
+                title=f"Rede — média e mediana ({canal_focus})",
+                yaxis_tickformat=".0%",
+                xaxis_title="Mês",
+                yaxis_title="Retenção",
+            )
+            style_period_line(fig, network["periodo"], kind="month")
+            st.plotly_chart(fig, use_container_width=True)
 
-        highlight_period = LAST_COMPLETE_MONTH
-        if highlight_period is None or not (ret_f["periodo"] == highlight_period).any():
-            highlight_period = (
-                ret_f.loc[ret_f["mes_completo"], "periodo"].max()
-                if ret_f["mes_completo"].any()
-                else ret_f["periodo"].max()
+            stats_c = ret_channel_stats[ret_channel_stats["canal"] == canal_focus]
+            st.dataframe(
+                stats_c.sort_values("retencao_media", ascending=False).assign(
+                    retencao_media=lambda d: d["retencao_media"].map(format_pct),
+                    retencao_mediana=lambda d: d["retencao_mediana"].map(format_pct),
+                    retencao_ultimo_mes=lambda d: d["retencao_ultimo_mes"].map(format_pct),
+                )[
+                    [
+                        "Box",
+                        "retencao_media",
+                        "retencao_mediana",
+                        "retencao_ultimo_mes",
+                    ]
+                ],
+                use_container_width=True,
+                hide_index=True,
             )
-        latest = ret_f[ret_f["periodo"] == highlight_period].sort_values(
-            "retencao", ascending=False
-        )
-        if not latest.empty:
-            top = latest.iloc[0]
-            bottom = latest.iloc[-1]
-            label = pd.Timestamp(highlight_period).strftime("%b/%Y")
-            c1, c2 = st.columns(2)
-            c1.success(
-                f"Melhor retenção no último mês completo ({label}): "
-                f"**{top['Box']}** — {format_pct(top['retencao'])}"
+
+            highlight_period = last_complete_month(ret_f_c["periodo"], data_max_real)
+            if highlight_period is None:
+                highlight_period = ret_f_c["periodo"].max()
+            latest = ret_f_c[ret_f_c["periodo"] == highlight_period].sort_values(
+                "retencao", ascending=False
             )
-            c2.error(
-                f"Pior retenção no último mês completo ({label}): "
-                f"**{bottom['Box']}** — {format_pct(bottom['retencao'])}"
-            )
+            if not latest.empty:
+                top = latest.iloc[0]
+                bottom = latest.iloc[-1]
+                label = pd.Timestamp(highlight_period).strftime("%b/%Y")
+                c1, c2 = st.columns(2)
+                c1.success(
+                    f"Melhor retenção {canal_focus} no último mês completo ({label}): "
+                    f"**{top['Box']}** — {format_pct(top['retencao'])}"
+                )
+                c2.error(
+                    f"Pior retenção {canal_focus} no último mês completo ({label}): "
+                    f"**{bottom['Box']}** — {format_pct(bottom['retencao'])}"
+                )
 
 with tab_daily:
     st.header("Check-ins por dia")
@@ -1171,7 +1685,9 @@ with tab_daily:
     )
     fig.update_layout(xaxis_title="Semana", yaxis_title="Check-ins")
     style_period_line(fig, weekly["Semana"], kind="week")
+    style_box_traces(fig, minha_box)
     st.plotly_chart(fig, use_container_width=True)
+    st.caption("Linha forte = Minha box; demais em cinza claro.")
 
     network_daily = (
         daily.groupby("Dia")["checkins_dia"].mean().reset_index(name="media_rede")
@@ -1417,6 +1933,68 @@ with tab_hours:
 
 with tab_hyrox:
     st.header("Hyrox")
+
+    # --- 2) Retenção na box: fez Hyrox no mês vs não fez ---
+    st.subheader("Retenção na box: quem fez Hyrox vs quem não fez")
+    st.caption(
+        "Em cada mês M, o aluno é classificado como 'fez Hyrox' se teve ≥1 check-in Hyrox. "
+        "Retenção = voltou à **box** em M+1 em qualquer modalidade. "
+        "Só meses completos entram na média (salvo toggle de mês parcial)."
+    )
+    hyrox_exposure = retention_by_hyrox_exposure(checkins_f)
+    if hyrox_exposure.empty:
+        st.info("Sem dados suficientes para retenção por exposição Hyrox.")
+    else:
+        hyrox_exposure = hyrox_exposure.copy()
+        hyrox_exposure["mes_completo"] = hyrox_exposure["periodo"].map(month_is_complete)
+        exp_metrics = (
+            hyrox_exposure
+            if include_partial_month
+            else hyrox_exposure[hyrox_exposure["mes_completo"]]
+        )
+        period_lo = start_date.to_period("M").to_timestamp()
+        period_hi = end_date.to_period("M").to_timestamp()
+        exp_metrics = exp_metrics[
+            (exp_metrics["periodo"] >= period_lo) & (exp_metrics["periodo"] <= period_hi)
+        ]
+        if exp_metrics.empty:
+            st.info("Sem meses elegíveis no período para exposição Hyrox.")
+        else:
+            by_box_grupo = (
+                exp_metrics.groupby(["Box", "grupo"], as_index=False)
+                .agg(
+                    retencao=("retencao", "mean"),
+                    base_media=("alunos_base", "mean"),
+                    meses=("retencao", "count"),
+                )
+            )
+            rede_grupo = (
+                exp_metrics.groupby("grupo", as_index=False)
+                .agg(retencao=("retencao", "mean"), base_media=("alunos_base", "mean"))
+            )
+            rede_grupo["Box"] = "Rede"
+            plot_exp = pd.concat(
+                [by_box_grupo[["Box", "grupo", "retencao"]], rede_grupo[["Box", "grupo", "retencao"]]],
+                ignore_index=True,
+            )
+            fig = px.bar(
+                plot_exp,
+                x="Box",
+                y="retencao",
+                color="grupo",
+                barmode="group",
+                title="Retenção na box: alunos que fizeram Hyrox vs não fizeram",
+            )
+            fig.update_layout(yaxis_tickformat=".0%", yaxis_title="Retenção M→M+1", xaxis_title="")
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(
+                by_box_grupo.assign(
+                    retencao=lambda d: d["retencao"].map(format_pct),
+                    base_media=lambda d: d["base_media"].map(lambda v: format_num(v, 0)),
+                ).sort_values(["Box", "grupo"]),
+                use_container_width=True,
+                hide_index=True,
+            )
 
     # --- Retenção do programa Hyrox (todas as boxes com Hyrox) ---
     hyrox_program_series = []
