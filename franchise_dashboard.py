@@ -167,26 +167,33 @@ def load_all_boxes():
     return aulas, checkins, manifest
 
 
-def retention_monthly_28d(df, retention_window_days):
+def retention_monthly_cohort(df):
+    """Retenção clássica mês a mês.
+
+    Dos alunos que treinaram no mês anterior (M-1), qual % voltou no mês atual (M).
+    """
     rows = []
     periods = sorted(df["Mês"].dropna().unique())
     for period in periods:
-        period_df = df[df["Mês"] == period]
-        if period_df.empty:
+        previous_period = (pd.Timestamp(period) - pd.DateOffset(months=1)).to_period(
+            "M"
+        ).to_timestamp()
+        current_df = df[df["Mês"] == period]
+        previous_df = df[df["Mês"] == previous_period]
+        if current_df.empty or previous_df.empty:
             continue
-        period_start = pd.to_datetime(period_df["Data Base"].min())
-        lookback_start = period_start - timedelta(days=retention_window_days)
-        lookback_end = period_start - timedelta(days=1)
-        previous_window = df[
-            (df["Data Base"] >= lookback_start) & (df["Data Base"] <= lookback_end)
-        ]
-        current_students = set(period_df["Cliente Limpo"])
-        previous_students = set(previous_window["Cliente Limpo"])
-        retained = current_students.intersection(previous_students)
-        rate = len(retained) / len(current_students) if current_students else np.nan
+
+        current_students = set(current_df["Cliente Limpo"])
+        previous_students = set(previous_df["Cliente Limpo"])
+        if not previous_students:
+            continue
+
+        retained = previous_students.intersection(current_students)
+        rate = len(retained) / len(previous_students)
         rows.append(
             {
                 "periodo": period,
+                "alunos_base": len(previous_students),
                 "alunos_periodo": len(current_students),
                 "alunos_retidos": len(retained),
                 "retencao": rate,
@@ -240,8 +247,8 @@ selected_boxes = st.sidebar.multiselect(
     default=available_boxes,
     key="franchise_boxes",
 )
-retention_window_days = st.sidebar.number_input(
-    "Janela de retenção (dias)",
+active_window_days = st.sidebar.number_input(
+    "Janela de aluno ativo (dias)",
     min_value=7,
     max_value=90,
     value=28,
@@ -311,7 +318,7 @@ daily_stats = (
     .reset_index()
 )
 
-active_cutoff = checkins_f["Data Base"].max() - timedelta(days=retention_window_days)
+active_cutoff = checkins_f["Data Base"].max() - timedelta(days=active_window_days)
 active = (
     checkins_f[checkins_f["Data Base"] >= active_cutoff]
     .groupby("Box")["Cliente Limpo"]
@@ -334,9 +341,9 @@ ocup_stats = (
 retention_rows = []
 retention_series = []
 for box_name, box_df in checkins.groupby("Box"):
-    # Retention uses lookback outside filtered window, so base on full selected boxes
-    # but report periods intersecting the filter.
-    monthly = retention_monthly_28d(box_df, retention_window_days)
+    # Usa histórico completo da box para formar a coorte M-1 → M,
+    # e depois filtra os meses exibidos pelo período da sidebar.
+    monthly = retention_monthly_cohort(box_df)
     if monthly.empty:
         continue
     monthly = monthly.copy()
@@ -375,6 +382,11 @@ tab_rank, tab_ret, tab_daily, tab_hours, tab_data = st.tabs(
 
 with tab_rank:
     st.header("Ranking de boxes")
+    st.caption(
+        "Retenção = dos alunos que treinaram no mês anterior (M-1), quantos voltaram no mês (M). "
+        "Retenção média no período = média dessas taxas mensais no filtro de datas "
+        "(não é só o mês atual)."
+    )
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Boxes no filtro", len(selected_boxes))
     c2.metric(
@@ -425,6 +437,11 @@ with tab_rank:
 
 with tab_ret:
     st.header("Retenção mensal por box")
+    st.caption(
+        "Coorte mês a mês: base = alunos com check-in em M-1; "
+        "retidos = interseção com alunos de M. "
+        "A média no ranking é a média dessas taxas no período selecionado."
+    )
     if retention_all.empty:
         st.info("Sem histórico suficiente para calcular retenção.")
     else:
