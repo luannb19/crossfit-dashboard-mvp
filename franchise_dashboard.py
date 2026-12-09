@@ -96,6 +96,25 @@ def clean_client_name(name):
     return name.strip().upper()
 
 
+def classify_origin_from_name_and_origin(row):
+    """Separa contrato da box de Gympass/Total Pass (mesma lógica do dashboard single-box)."""
+    name = str(row.get("Cliente", "")).strip().upper()
+    origem = str(row.get("Origem", "")).strip().upper()
+
+    if name.endswith("GYMPASS") or "GYMPASS" in origem or "WELLHUB" in origem:
+        return "Gympass"
+
+    if (
+        name.endswith("TOTAL PASS")
+        or name.endswith("TOTALPASS")
+        or "TOTAL PASS" in origem
+        or "TOTALPASS" in origem.replace(" ", "")
+    ):
+        return "Total Pass"
+
+    return "Contrato Box"
+
+
 def week_start(date_series):
     return date_series - pd.to_timedelta(date_series.dt.weekday, unit="D")
 
@@ -278,6 +297,9 @@ def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> p
     O share é calculado **dentro de cada mês** (não no período inteiro),
     e depois tiramos a média dos meses. Assim evitamos somar a base
     acumulada de 1–2 anos e parecer que a box tem centenas de alunos Hyrox.
+
+    Conta só **Contrato Box** (exclui Gympass/Total Pass), para o total da box
+    e o % Hyrox refletirem a base própria — não day-pass/parceiros.
     """
     empty_cols = [
         "Box",
@@ -290,6 +312,12 @@ def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> p
         return pd.DataFrame(columns=empty_cols)
 
     tmp = df.copy()
+    if "Origem Grupo" not in tmp.columns:
+        tmp["Origem Grupo"] = tmp.apply(classify_origin_from_name_and_origin, axis=1)
+    tmp = tmp[tmp["Origem Grupo"] == "Contrato Box"].copy()
+    if tmp.empty:
+        return pd.DataFrame(columns=empty_cols)
+
     if "Mês" not in tmp.columns:
         tmp["Mês"] = month_start(pd.to_datetime(tmp["Data Base"], errors="coerce"))
     tmp["is_hyrox"] = tmp["Programa"].map(is_hyrox_program)
@@ -1109,9 +1137,10 @@ with tab_hyrox:
         st.caption(
             "Mesma coorte M-1 → M. CrossFit = programas core (CrossFit / Cross / Cross Light / Kids). "
             "Aluno Hyrox primário = em cada mês, ≥60% dos check-ins da pessoa foram Hyrox. "
+            "Contagens de alunos usam só **Contrato Box** (exclui Gympass/Total Pass). "
             "`alunos_hyrox_primarios` = média mensal; "
-            "`alunos_box_ultimo_mes` = alunos distintos da box no último mês do filtro; "
-            "`pct_hyrox_periodo` = média mensal de (Hyrox primários / alunos da box)."
+            "`alunos_box_ultimo_mes` = alunos distintos (contrato) no último mês do filtro; "
+            "`pct_hyrox_periodo` = média mensal de (Hyrox primários / alunos contrato da box)."
         )
         if not hyrox_program_series or not crossfit_program_series:
             st.info("Sem dados suficientes para comparar Hyrox vs CrossFit.")
