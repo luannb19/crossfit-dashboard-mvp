@@ -12,6 +12,8 @@ from analytics.churn_risk import at_risk_students, churn_rate_by_frequency_drop
 from analytics.cohorts import (
     cohort_activity_matrix,
     cohort_retention_summary,
+    experimental_to_student_conversion,
+    prepare_cohort_checkins,
     survival_curve,
 )
 from analytics.occupancy_slots import (
@@ -32,13 +34,26 @@ def _complete_only(df, month_col, month_is_complete, include_partial):
 
 
 @st.cache_data(show_spinner=False)
-def cached_cohort_matrix(_hash, checkins: pd.DataFrame, max_offset: int = 6, canal: str = "Todos"):
-    work = checkins
-    if canal == "Contrato":
-        work = checkins[checkins["Origem Grupo"] == "Contrato Box"]
-    elif canal == "Pass":
-        work = checkins[checkins["Origem Grupo"].isin(["Gympass", "Total Pass"])]
-    return cohort_activity_matrix(work, max_offset=max_offset)
+def cached_cohort_matrix(
+    _hash,
+    checkins: pd.DataFrame,
+    max_offset: int = 6,
+    tipo: str = "Sem experimentais",
+    data_max=None,
+    include_partial_month: bool = False,
+):
+    work = prepare_cohort_checkins(checkins, tipo=tipo)
+    return cohort_activity_matrix(
+        work,
+        max_offset=max_offset,
+        data_max=data_max,
+        include_partial_month=include_partial_month,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def cached_experimental_conversion(_hash, checkins: pd.DataFrame, window_days: int = 30):
+    return experimental_to_student_conversion(checkins, window_days=window_days)
 
 
 @st.cache_data(show_spinner=False)
@@ -72,6 +87,7 @@ def render_cohorts_tab(
     selected_boxes,
     month_is_complete,
     include_partial_month,
+    data_max_real,
     format_pct,
     format_num,
     apply_theme,
@@ -83,8 +99,9 @@ def render_cohorts_tab(
     st.header("Coortes de novos alunos")
     st.caption(
         "Coorte = mês do **primeiro check-in** na box (ignorando o 1º mês da base). "
-        "Celula = % da coorte ainda ativo naquele offset. Use o seletor para ver o heatmap "
-        "de qualquer box; barras e curva comparam a rede."
+        "Células ainda não observadas (M+k incompleto) ficam em branco — nunca 0%. "
+        "Médias da curva e do M+3 usam só coortes que já completaram aquele mês, "
+        "ponderadas pelo tamanho."
     )
 
     base = checkins_f[checkins_f["Box"].isin(selected_boxes)].copy()
@@ -92,17 +109,29 @@ def render_cohorts_tab(
         st.info("Sem check-ins no filtro.")
         return
 
-    canal = st.radio(
-        "Canal da coorte",
-        options=["Todos", "Contrato", "Pass"],
+    tipo = st.radio(
+        "Tipo de aluno novo",
+        options=["Sem experimentais", "Todos", "Só contrato", "Só Pass"],
         horizontal=True,
-        key="cohort_canal",
+        index=0,
+        key="cohort_tipo_aluno",
+        help=(
+            "Sem experimentais: ignora nomes com 'experimental'; se a pessoa voltar "
+            "sem a tag, a entrada conta a partir desse check-in. "
+            "Só contrato / Só Pass usam a classificação Origem Grupo do app."
+        ),
     )
-    matrix = cached_cohort_matrix(_frame_hash(base), base, max_offset=6, canal=canal)
+    matrix = cached_cohort_matrix(
+        _frame_hash(base),
+        base,
+        max_offset=6,
+        tipo=tipo,
+        data_max=pd.Timestamp(data_max_real) if data_max_real is not None else None,
+        include_partial_month=include_partial_month,
+    )
     if matrix.empty:
-        st.info("Sem coortes calculáveis (base curta demais?).")
+        st.info("Sem coortes calculáveis (base curta demais ou filtro sem alunos?).")
         return
-    matrix = _complete_only(matrix, "coorte", month_is_complete, include_partial_month)
 
     box_opts = sorted(matrix["Box"].unique())
     focus = st.selectbox(
@@ -111,27 +140,130 @@ def render_cohorts_tab(
         index=box_opts.index(minha_box) if minha_box in box_opts else 0,
         key="cohort_heatmap_box",
     )
-    heat = matrix[matrix["Box"] == focus]
+    heat = matrix[matrix["Box"] == focus].copy()
     if not heat.empty:
+        sizes = (
+            heat.groupby("coorte", as_index=False)["tamanho_coorte"]
+            .first()
+            .sort_values("coorte")
+        )
         pivot = heat.pivot_table(
             index="coorte", columns="offset", values="pct_ativo", aggfunc="mean"
+        ).sort_index()
+        ativos_pivot = heat.pivot_table(
+            index="coorte", columns="offset", values="ativos", aggfunc="mean"
+        ).reindex(index=pivot.index, columns=pivot.columns)
+        n_by_coorte = sizes.set_index("coorte")["tamanho_coorte"].reindex(pivot.index)
+
+        y_labels = []
+        for coorte, n in n_by_coorte.items():
+            label = pd.Timestamp(coorte).strftime("%Y-%m")
+            if int(n) < 10:
+                y_labels.append(f"{label}  · n={int(n)}*")
+            else:
+                y_labels.append(f"{label}  · n={int(n)}")
+
+        z = pivot.to_numpy(dtype=float)
+        text = [
+            ["" if (isinstance(v, float) and np.isnan(v)) else f"{float(v):.0%}" for v in row]
+            for row in z
+        ]
+        # hover: label / % / ativos / n da coorte
+        custom = np.empty(z.shape, dtype=object)
+        for i, coorte in enumerate(pivot.index):
+            n = int(n_by_coorte.loc[coorte])
+            label = pd.Timestamp(coorte).strftime("%Y-%m")
+            for j, off in enumerate(pivot.columns):
+                ativos_v = ativos_pivot.iloc[i, j]
+                pct_v = z[i, j]
+                if pd.isna(pct_v):
+                    custom[i, j] = (label, n, "—", "ainda não observado")
+                else:
+                    ativos_i = int(ativos_v) if pd.notna(ativos_v) else 0
+                    custom[i, j] = (label, n, f"{ativos_i}", f"{pct_v:.0%}")
+
+        from plotly.subplots import make_subplots
+
+        fig = make_subplots(
+            rows=1,
+            cols=2,
+            column_widths=[0.14, 0.86],
+            shared_yaxes=True,
+            horizontal_spacing=0.03,
+            subplot_titles=("n", None),
         )
-        pivot.index = pd.to_datetime(pivot.index).strftime("%Y-%m")
-        fig = px.imshow(
-            pivot,
-            aspect="auto",
-            color_continuous_scale="YlOrRd",
-            labels=dict(x="Meses desde entrada", y="Coorte", color="% ativo"),
-            title=f"Heatmap de coortes — {focus} ({canal})",
-            text_auto=".0%",
+        bar_colors = [
+            "#E67E22" if int(n) < 10 else "#95A5A6" for n in n_by_coorte.values
+        ]
+        fig.add_trace(
+            go.Bar(
+                x=n_by_coorte.values,
+                y=list(range(len(y_labels))),
+                orientation="h",
+                marker_color=bar_colors,
+                text=[str(int(n)) for n in n_by_coorte.values],
+                textposition="outside",
+                hovertemplate="n=%{x}<extra></extra>",
+                showlegend=False,
+                name="n",
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Heatmap(
+                z=z,
+                x=[str(int(c)) for c in pivot.columns],
+                y=list(range(len(y_labels))),
+                text=text,
+                texttemplate="%{text}",
+                customdata=custom,
+                hovertemplate=(
+                    "Coorte %{customdata[0]}<br>M+%{x}<br>%{customdata[3]}"
+                    "<br>ativos %{customdata[2]} / n=%{customdata[1]}<extra></extra>"
+                ),
+                colorscale="YlOrRd",
+                zmin=0,
+                zmax=1,
+                colorbar=dict(title="% ativo"),
+                xgap=1,
+                ygap=1,
+            ),
+            row=1,
+            col=2,
+        )
+        fig.update_yaxes(
+            tickmode="array",
+            tickvals=list(range(len(y_labels))),
+            ticktext=y_labels,
+            autorange="reversed",
+            row=1,
+            col=1,
+        )
+        fig.update_yaxes(showticklabels=False, autorange="reversed", row=1, col=2)
+        fig.update_xaxes(title_text="n alunos", row=1, col=1)
+        fig.update_xaxes(title_text="Meses desde entrada", row=1, col=2)
+        fig.update_layout(
+            title=f"Heatmap de coortes — {focus} ({tipo})",
+            height=max(420, 28 * len(y_labels) + 120),
         )
         apply_theme(fig)
         st.plotly_chart(fig, use_container_width=True)
+        st.caption(
+            "Coluna à esquerda = tamanho da coorte (laranja se n < 10, marcado com *). "
+            "Células em branco = mês ainda não observado."
+        )
 
     summary = cohort_retention_summary(matrix, offset=3)
     if not summary.empty:
         summary = summary.sort_values("pct_ativo", ascending=True)
         colors = [color_minha if b == minha_box else color_other for b in summary["Box"]]
+        hover = [
+            f"{b}<br>{format_pct(p)}<br>{int(c)} coortes · {int(a)} alunos"
+            for b, p, c, a in zip(
+                summary["Box"], summary["pct_ativo"], summary["coortes"], summary["alunos"]
+            )
+        ]
         fig = go.Figure(
             go.Bar(
                 x=summary["pct_ativo"],
@@ -140,25 +272,35 @@ def render_cohorts_tab(
                 marker_color=colors,
                 text=[format_pct(v) for v in summary["pct_ativo"]],
                 textposition="outside",
+                hovertext=hover,
+                hoverinfo="text",
             )
         )
+        # média rede ponderada por alunos
+        pesos = summary["alunos"]
+        rede_media = (
+            np.average(summary["pct_ativo"], weights=pesos) if pesos.sum() else np.nan
+        )
         fig.add_vline(
-            x=summary["pct_ativo"].mean(),
+            x=rede_media,
             line_dash="dash",
             line_color=color_rede,
             annotation_text="média rede",
         )
         fig.update_layout(
-            title="% ativo em M+3 por box",
+            title="% ativo em M+3 por box (ponderado; só coortes completas)",
             xaxis_tickformat=".0%",
             xaxis_title="",
             yaxis_title="",
         )
         apply_theme(fig)
         st.plotly_chart(fig, use_container_width=True)
-        st.caption("Barra destacada = Minha box; linha tracejada = média da rede.")
+        st.caption(
+            "Barra destacada = Minha box; linha tracejada = média ponderada da rede. "
+            "Hover mostra nº de coortes e alunos no cálculo."
+        )
 
-    # sobrevivência Minha box vs rede
+    # sobrevivência Minha box vs rede (média ponderada)
     my_mat = matrix[matrix["Box"] == minha_box]
     rede_curve = survival_curve(matrix)
     my_curve = survival_curve(my_mat) if not my_mat.empty else pd.DataFrame()
@@ -172,6 +314,7 @@ def render_cohorts_tab(
                 mode="lines",
                 line=dict(width=0),
                 showlegend=False,
+                hoverinfo="skip",
             )
         )
         fig.add_trace(
@@ -183,15 +326,23 @@ def render_cohorts_tab(
                 line=dict(width=0),
                 fill="tonexty",
                 fillcolor="rgba(31,78,121,0.15)",
+                hoverinfo="skip",
             )
         )
         fig.add_trace(
             go.Scatter(
-                name="Mediana rede",
+                name="Média rede",
                 x=rede_curve["offset"],
-                y=rede_curve["mediana"],
+                y=rede_curve["media"],
                 mode="lines+markers",
                 line=dict(color=color_rede, dash="dash"),
+                customdata=np.stack(
+                    [rede_curve["coortes"], rede_curve["alunos"]], axis=-1
+                ),
+                hovertemplate=(
+                    "M+%{x}<br>%{y:.0%}<br>"
+                    "%{customdata[0]} coortes · %{customdata[1]} alunos<extra>Rede</extra>"
+                ),
             )
         )
     if not my_curve.empty:
@@ -199,19 +350,139 @@ def render_cohorts_tab(
             go.Scatter(
                 name=minha_box,
                 x=my_curve["offset"],
-                y=my_curve["mediana"],
+                y=my_curve["media"],
                 mode="lines+markers",
                 line=dict(color=color_minha, width=3.5),
+                customdata=np.stack(
+                    [my_curve["coortes"], my_curve["alunos"]], axis=-1
+                ),
+                hovertemplate=(
+                    "M+%{x}<br>%{y:.0%}<br>"
+                    "%{customdata[0]} coortes · %{customdata[1]} alunos"
+                    f"<extra>{minha_box}</extra>"
+                ),
             )
         )
     fig.update_layout(
-        title="Curva de sobrevivência (M0–M6)",
+        title="Curva de sobrevivência (média ponderada, M0–M6)",
         xaxis_title="Meses desde entrada",
         yaxis_title="% ativo",
         yaxis_tickformat=".0%",
     )
     apply_theme(fig)
     st.plotly_chart(fig, use_container_width=True)
+
+    # Conversão experimental → aluno
+    st.subheader("Conversão experimental → aluno")
+    st.caption(
+        "Experimental = nome com 'experimental'. Convertido = 1º check-in sem a tag "
+        "em até 30 dias após o 1º experimental, na mesma box. Ligação por nome limpo."
+    )
+    conv = cached_experimental_conversion(_frame_hash(base), base, window_days=30)
+    conv = _complete_only(conv, "Mês", month_is_complete, include_partial_month)
+    if conv.empty:
+        st.info("Sem aulas experimentais no filtro.")
+    else:
+        # taxa média recente por box (ponderada)
+        latest_months = sorted(conv["Mês"].dropna().unique())[-6:]
+        recent = conv[conv["Mês"].isin(latest_months)]
+        by_box = (
+            recent.groupby("Box", as_index=False)
+            .agg(experimentais=("experimentais", "sum"), convertidos=("convertidos", "sum"))
+        )
+        by_box["taxa"] = np.where(
+            by_box["experimentais"] > 0,
+            by_box["convertidos"] / by_box["experimentais"],
+            np.nan,
+        )
+        by_box = by_box.sort_values("taxa", ascending=True)
+        colors = [color_minha if b == minha_box else color_other for b in by_box["Box"]]
+        fig = go.Figure(
+            go.Bar(
+                x=by_box["taxa"],
+                y=by_box["Box"],
+                orientation="h",
+                marker_color=colors,
+                text=[format_pct(v) for v in by_box["taxa"]],
+                textposition="outside",
+                customdata=np.stack(
+                    [by_box["convertidos"], by_box["experimentais"]], axis=-1
+                ),
+                hovertemplate=(
+                    "%{y}<br>%{x:.0%}<br>"
+                    "%{customdata[0]} convertidos / %{customdata[1]} experimentais"
+                    "<extra></extra>"
+                ),
+            )
+        )
+        fig.update_layout(
+            title="Taxa experimental → aluno (últimos 6 meses completos)",
+            xaxis_tickformat=".0%",
+            xaxis_title="",
+            yaxis_title="",
+        )
+        apply_theme(fig)
+        st.plotly_chart(fig, use_container_width=True)
+
+        my_conv = conv[conv["Box"] == minha_box].sort_values("Mês")
+        if not my_conv.empty:
+            fig = go.Figure()
+            fig.add_trace(
+                go.Bar(
+                    name="Experimentais",
+                    x=my_conv["Mês"],
+                    y=my_conv["experimentais"],
+                    marker_color=color_other,
+                )
+            )
+            fig.add_trace(
+                go.Bar(
+                    name="Convertidos ≤30d",
+                    x=my_conv["Mês"],
+                    y=my_conv["convertidos"],
+                    marker_color=color_minha,
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    name="Taxa",
+                    x=my_conv["Mês"],
+                    y=my_conv["taxa_conversao"],
+                    yaxis="y2",
+                    mode="lines+markers",
+                    line=dict(color=color_rede, width=2),
+                    hovertemplate="%{x|%Y-%m}<br>%{y:.0%}<extra>Taxa</extra>",
+                )
+            )
+            fig.update_layout(
+                title=f"Experimentais e conversão mensal — {minha_box}",
+                barmode="group",
+                yaxis=dict(title="Pessoas"),
+                yaxis2=dict(
+                    title="Taxa",
+                    overlaying="y",
+                    side="right",
+                    tickformat=".0%",
+                    range=[0, 1],
+                ),
+            )
+            apply_theme(fig)
+            st.plotly_chart(fig, use_container_width=True)
+
+        show = conv.copy()
+        show["Mês"] = pd.to_datetime(show["Mês"]).dt.strftime("%Y-%m")
+        show["taxa_conversao"] = show["taxa_conversao"].map(format_pct)
+        st.dataframe(
+            show.rename(
+                columns={
+                    "experimentais": "Experimentais",
+                    "convertidos": "Convertidos ≤30d",
+                    "taxa_conversao": "Taxa",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 
 def render_base_tab(

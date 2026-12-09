@@ -8,7 +8,13 @@ from analytics.student_base import (
     is_returning_month,
     monthly_base_flow,
 )
-from analytics.cohorts import cohort_activity_matrix, cohort_retention_summary, survival_curve
+from analytics.cohorts import (
+    cohort_activity_matrix,
+    cohort_retention_summary,
+    experimental_to_student_conversion,
+    prepare_cohort_checkins,
+    survival_curve,
+)
 from analytics.churn_risk import (
     at_risk_students,
     churn_rate_by_frequency_drop,
@@ -32,6 +38,8 @@ __all__ = [
     "monthly_base_flow",
     "cohort_activity_matrix",
     "cohort_retention_summary",
+    "experimental_to_student_conversion",
+    "prepare_cohort_checkins",
     "survival_curve",
     "frequency_drop_features",
     "churn_rate_by_frequency_drop",

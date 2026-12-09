@@ -2886,6 +2886,7 @@ with tab_cohorts:
         selected_boxes=selected_boxes,
         month_is_complete=month_is_complete,
         include_partial_month=include_partial_month,
+        data_max_real=data_max_real,
         format_pct=format_pct,
         format_num=format_num,
         apply_theme=apply_franchise_plotly_theme,
