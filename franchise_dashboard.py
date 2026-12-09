@@ -237,6 +237,33 @@ def hyrox_go_live_month(box_df: pd.DataFrame, min_monthly_checkins: int = 10):
     return pd.Timestamp(eligible.index.min())
 
 
+def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> pd.DataFrame:
+    """Alunos com share de check-ins Hyrox >= threshold, por box."""
+    if df.empty:
+        return pd.DataFrame(columns=["Box", "alunos_hyrox_primarios"])
+
+    tmp = df.copy()
+    tmp["is_hyrox"] = tmp["Programa"].map(is_hyrox_program)
+    by_student = (
+        tmp.groupby(["Box", "Cliente Limpo"])
+        .agg(
+            total_checkins=("is_hyrox", "size"),
+            hyrox_checkins=("is_hyrox", "sum"),
+        )
+        .reset_index()
+    )
+    by_student["share_hyrox"] = (
+        by_student["hyrox_checkins"] / by_student["total_checkins"]
+    )
+    primary = by_student[by_student["share_hyrox"] >= threshold]
+    return (
+        primary.groupby("Box")["Cliente Limpo"]
+        .nunique()
+        .rename("alunos_hyrox_primarios")
+        .reset_index()
+    )
+
+
 aulas_all, checkins_all, manifest = load_all_boxes()
 
 if aulas_all.empty or checkins_all.empty:
@@ -829,7 +856,8 @@ with tab_hyrox:
         # --- Comparativo Hyrox vs CrossFit ---
         st.subheader("Comparativo Hyrox vs CrossFit")
         st.caption(
-            "Mesma coorte M-1 → M. CrossFit = programas core (CrossFit / Cross / Cross Light / Kids)."
+            "Mesma coorte M-1 → M. CrossFit = programas core (CrossFit / Cross / Cross Light / Kids). "
+            "Aluno Hyrox = ≥60% dos check-ins da pessoa no período são de programas Hyrox."
         )
         if not hyrox_program_series or not crossfit_program_series:
             st.info("Sem dados suficientes para comparar Hyrox vs CrossFit.")
@@ -862,6 +890,17 @@ with tab_hyrox:
             compare["delta_hyrox_vs_cross"] = (
                 compare["retencao_hyrox"] - compare["retencao_crossfit"]
             )
+
+            # Contagem de alunos "primários" Hyrox no mesmo recorte de período/box.
+            primary_base = checkins_f.copy()
+            if hyrox_box_focus != "Todas":
+                primary_base = primary_base[primary_base["Box"] == hyrox_box_focus]
+            primary_counts = count_hyrox_primary_students(primary_base, threshold=0.60)
+            compare = compare.merge(primary_counts, on="Box", how="left")
+            compare["alunos_hyrox_primarios"] = (
+                compare["alunos_hyrox_primarios"].fillna(0).astype(int)
+            )
+
             compare = compare.sort_values("delta_hyrox_vs_cross", ascending=False)
 
             if compare.empty:
@@ -876,7 +915,15 @@ with tab_hyrox:
                         delta_hyrox_vs_cross=lambda d: d["delta_hyrox_vs_cross"].map(
                             lambda v: f"{v:+.1%}" if pd.notna(v) else "-"
                         ),
-                    ),
+                    )[
+                        [
+                            "Box",
+                            "retencao_hyrox",
+                            "retencao_crossfit",
+                            "delta_hyrox_vs_cross",
+                            "alunos_hyrox_primarios",
+                        ]
+                    ],
                     use_container_width=True,
                     hide_index=True,
                 )
