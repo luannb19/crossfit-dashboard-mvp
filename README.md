@@ -44,14 +44,31 @@ git push
 
 ### Deploy Streamlit Cloud
 
-Crie **dois apps** apontando para o mesmo repo `luannb19/crossfit-dashboard-mvp`:
+Crie **dois apps** no [share.streamlit.io](https://share.streamlit.io) apontando para o mesmo repo `luannb19/crossfit-dashboard-mvp`.
 
-| App | Main file |
-|---|---|
-| Dashboard box | `crossfit_dashboard.py` |
-| Comparativo franquias | `franchise_dashboard.py` |
+| App | Branch | Main file path |
+|---|---|---|
+| Dashboard box | `main` | `crossfit_dashboard.py` |
+| Comparativo franquias | `main` (após merge do PR) ou `cursor/franchise-comparison-dash-6659` | `franchise_dashboard.py` |
+
+Passos para o comparativo de franquias:
+
+1. Abra [share.streamlit.io](https://share.streamlit.io) e faça login com GitHub
+2. **Create app** → **Yup, I have an app**
+3. Repository: `luannb19/crossfit-dashboard-mvp`
+4. Branch: `cursor/franchise-comparison-dash-6659` (ou `main` depois do merge)
+5. Main file path: `franchise_dashboard.py`
+6. App URL (opcional): `sfrc-franquias` (ou similar)
+7. Advanced settings (opcional) — Secrets:
+
+```toml
+password = "superforce123"
+```
+
+8. Deploy
 
 Requirements: `requirements.txt` (inclui `pyarrow`, `lxml`, `html5lib`).
+Config compartilhada: `.streamlit/config.toml`.
 
 ## 📦 Estrutura
 

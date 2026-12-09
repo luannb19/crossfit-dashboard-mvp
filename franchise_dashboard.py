@@ -12,6 +12,21 @@ import streamlit as st
 
 VALID_PASSWORDS = ["superforce123", "admin123"]
 BOXES_DIR = Path("data") / "boxes"
+
+
+def get_valid_passwords():
+    """Prefer Streamlit Cloud secrets when available."""
+    try:
+        if "passwords" in st.secrets:
+            value = st.secrets["passwords"]
+            if isinstance(value, str):
+                return [value]
+            return list(value)
+        if "password" in st.secrets:
+            return [str(st.secrets["password"])]
+    except Exception:
+        pass
+    return VALID_PASSWORDS
 WEEKDAY_ORDER = [
     "Monday",
     "Tuesday",
@@ -42,7 +57,7 @@ def check_login():
     st.title("Login")
     password = st.text_input("Senha", type="password")
     if st.button("Entrar"):
-        if password in VALID_PASSWORDS:
+        if password in get_valid_passwords():
             st.session_state.logged_in = True
             st.rerun()
         st.error("Senha incorreta")
