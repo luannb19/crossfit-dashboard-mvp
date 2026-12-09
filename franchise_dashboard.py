@@ -10,6 +10,9 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import franchise_extra_tabs as extra_tabs
+from analytics.peer_groups import nearest_peer_boxes
+
 VALID_PASSWORDS = ["superforce123", "admin123"]
 BOXES_DIR = Path("data") / "boxes"
 
@@ -799,6 +802,31 @@ include_partial_month = st.sidebar.toggle(
     help="Desligado: métricas e 'último mês' usam só meses completos. "
     "Ligado: inclui o mês parcial nos gráficos (tracejado/parcial).",
 )
+compare_scope = st.sidebar.radio(
+    "Comparar Minha box com",
+    options=["Rede inteira", "Boxes parecidas"],
+    index=0,
+    key="franchise_compare_scope",
+)
+st.sidebar.subheader("Receita (simulação)")
+ticket_contrato = st.sidebar.number_input(
+    "Ticket médio contrato (R$)",
+    min_value=0.0,
+    value=189.0,
+    step=10.0,
+)
+repasse_gympass = st.sidebar.number_input(
+    "Repasse Gympass por check-in (R$)",
+    min_value=0.0,
+    value=12.0,
+    step=1.0,
+)
+repasse_totalpass = st.sidebar.number_input(
+    "Repasse Total Pass por check-in (R$)",
+    min_value=0.0,
+    value=10.0,
+    step=1.0,
+)
 active_window_days = st.sidebar.number_input(
     "Janela de aluno ativo (dias)",
     min_value=7,
@@ -1045,6 +1073,17 @@ ranking = ranking.merge(ocup_stats, on="Box", how="left")
 ranking = ranking.merge(retention_stats, on="Box", how="left")
 ranking = ranking.sort_values("retencao_media", ascending=False)
 
+# Pares da Minha box (usado na aba Minha box e no escopo de comparação)
+_peer_feats = extra_tabs.build_peer_features(ranking, ocup_coverage, checkins_f)
+_peer_df = nearest_peer_boxes(_peer_feats, minha_box, n=4)
+PEER_BOXES = _peer_df["Box"].tolist() if not _peer_df.empty else []
+COMPARE_BOXES = (
+    PEER_BOXES + [minha_box]
+    if compare_scope == "Boxes parecidas" and PEER_BOXES
+    else selected_boxes
+)
+ranking_compare = ranking[ranking["Box"].isin(COMPARE_BOXES)].copy()
+
 (
     tab_minha,
     tab_rank,
@@ -1053,6 +1092,10 @@ ranking = ranking.sort_values("retencao_media", ascending=False)
     tab_hours,
     tab_hyrox,
     tab_pass,
+    tab_cohorts,
+    tab_base,
+    tab_risco,
+    tab_receita,
     tab_extras,
     tab_data,
 ) = st.tabs(
@@ -1064,6 +1107,10 @@ ranking = ranking.sort_values("retencao_media", ascending=False)
         "Horários",
         "Hyrox",
         "Pass (Gympass/TP)",
+        "Coortes",
+        "Base de alunos",
+        "Risco de saída",
+        "Receita",
         "Programas extras",
         "Dados",
     ]
@@ -1072,25 +1119,32 @@ ranking = ranking.sort_values("retencao_media", ascending=False)
 with tab_minha:
     st.header(f"Minha box — {minha_box}")
     st.caption(
-        "KPIs com delta vs média da rede (boxes selecionadas), posição no ranking, "
-        "retenção vs faixa P25–P75 e horários vs rede."
+        "KPIs com delta vs a referência escolhida na sidebar (Rede inteira ou Boxes parecidas), "
+        "posição no ranking, retenção vs faixa P25–P75 e horários vs rede."
     )
     my = ranking[ranking["Box"] == minha_box]
     if my.empty:
         st.warning("Selecione sua box também no filtro de Boxes da sidebar.")
     else:
         my_row = my.iloc[0]
-        net_ret = ranking["retencao_media"].mean()
-        net_alunos = ranking["media_alunos_unicos_mes"].mean()
-        net_checkins = ranking["media_checkins_dia"].mean()
-        net_ocup = (
-            ocup_for_network["ocupacao_media"].mean()
+        ref = ranking_compare
+        net_ret = ref["retencao_media"].mean()
+        net_alunos = ref["media_alunos_unicos_mes"].mean()
+        net_checkins = ref["media_checkins_dia"].mean()
+        ocup_ref = (
+            ocup_for_network[ocup_for_network["Box"].isin(COMPARE_BOXES)]
             if not ocup_for_network.empty
-            else ranking["ocupacao_media"].mean()
+            else ref
         )
+        net_ocup = (
+            ocup_ref["ocupacao_media"].mean()
+            if "ocupacao_media" in ocup_ref.columns and not ocup_ref.empty
+            else ref["ocupacao_media"].mean()
+        )
+        ref_label = "pares" if compare_scope == "Boxes parecidas" else "rede"
 
         def rank_pos(col, ascending=False):
-            ordered = ranking.sort_values(col, ascending=ascending)["Box"].tolist()
+            ordered = ref.sort_values(col, ascending=ascending)["Box"].tolist()
             return ordered.index(minha_box) + 1 if minha_box in ordered else None
 
         k1, k2, k3, k4 = st.columns(4)
@@ -1098,7 +1152,7 @@ with tab_minha:
             "Retenção média",
             format_pct(my_row["retencao_media"]),
             delta=(
-                f"{(my_row['retencao_media'] - net_ret) * 100:.1f} pp vs rede"
+                f"{(my_row['retencao_media'] - net_ret) * 100:.1f} pp vs {ref_label}"
                 if pd.notna(my_row["retencao_media"]) and pd.notna(net_ret)
                 else None
             ),
@@ -1107,7 +1161,8 @@ with tab_minha:
             "Alunos únicos/mês",
             format_num(my_row["media_alunos_unicos_mes"], 0),
             delta=(
-                format_num(my_row["media_alunos_unicos_mes"] - net_alunos, 0) + " vs rede"
+                format_num(my_row["media_alunos_unicos_mes"] - net_alunos, 0)
+                + f" vs {ref_label}"
                 if pd.notna(my_row["media_alunos_unicos_mes"]) and pd.notna(net_alunos)
                 else None
             ),
@@ -1116,7 +1171,8 @@ with tab_minha:
             "Check-ins/dia",
             format_num(my_row["media_checkins_dia"], 1),
             delta=(
-                format_num(my_row["media_checkins_dia"] - net_checkins, 1) + " vs rede"
+                format_num(my_row["media_checkins_dia"] - net_checkins, 1)
+                + f" vs {ref_label}"
                 if pd.notna(my_row["media_checkins_dia"]) and pd.notna(net_checkins)
                 else None
             ),
@@ -1125,18 +1181,18 @@ with tab_minha:
             "Ocupação média",
             format_pct(my_row["ocupacao_media"]),
             delta=(
-                f"{(my_row['ocupacao_media'] - net_ocup) * 100:.1f} pp vs rede"
+                f"{(my_row['ocupacao_media'] - net_ocup) * 100:.1f} pp vs {ref_label}"
                 if pd.notna(my_row["ocupacao_media"]) and pd.notna(net_ocup)
                 else None
             ),
         )
 
         st.markdown(
-            f"Posições no ranking (1 = melhor): "
-            f"retenção **{rank_pos('retencao_media')}**/ {len(ranking)}, "
-            f"alunos **{rank_pos('media_alunos_unicos_mes')}**/ {len(ranking)}, "
-            f"check-ins/dia **{rank_pos('media_checkins_dia')}**/ {len(ranking)}, "
-            f"ocupação **{rank_pos('ocupacao_media')}**/ {len(ranking)}."
+            f"Posições no ranking vs **{compare_scope}** (1 = melhor): "
+            f"retenção **{rank_pos('retencao_media')}**/ {len(ref)}, "
+            f"alunos **{rank_pos('media_alunos_unicos_mes')}**/ {len(ref)}, "
+            f"check-ins/dia **{rank_pos('media_checkins_dia')}**/ {len(ref)}, "
+            f"ocupação **{rank_pos('ocupacao_media')}**/ {len(ref)}."
         )
 
         with st.container(border=True):
@@ -1277,6 +1333,20 @@ with tab_minha:
                     use_container_width=True,
                     hide_index=True,
                 )
+
+        extra_tabs.render_peers_on_minha_box(
+            ranking=ranking,
+            ocup_coverage=ocup_coverage,
+            checkins_f=checkins_f,
+            minha_box=minha_box,
+            compare_scope=compare_scope,
+            peer_boxes=PEER_BOXES,
+            format_pct=format_pct,
+            format_num=format_num,
+            apply_theme=apply_franchise_plotly_theme,
+            color_minha=COLOR_MINHA_BOX,
+            color_rede=COLOR_REDE,
+        )
 
 with tab_rank:
     st.header("Ranking de boxes")
@@ -1930,6 +2000,13 @@ with tab_hours:
             use_container_width=True,
             hide_index=True,
         )
+
+    extra_tabs.render_hours_capacity_section(
+        aulas_f=aulas_f,
+        minha_box=minha_box,
+        format_pct=format_pct,
+        apply_theme=apply_franchise_plotly_theme,
+    )
 
 with tab_hyrox:
     st.header("Hyrox")
@@ -2789,6 +2866,83 @@ with tab_pass:
                 )
                 style_period_line(fig, evol_ci["Mês"], kind="month")
                 st.plotly_chart(fig, use_container_width=True)
+
+        extra_tabs.render_pass_conversion_section(
+            checkins_f=checkins_f,
+            selected_boxes=selected_boxes,
+            minha_box=minha_box,
+            format_pct=format_pct,
+            format_num=format_num,
+            apply_theme=apply_franchise_plotly_theme,
+            color_minha=COLOR_MINHA_BOX,
+            color_other=COLOR_OTHER,
+        )
+
+
+with tab_cohorts:
+    extra_tabs.render_cohorts_tab(
+        checkins_f=checkins_f,
+        minha_box=minha_box,
+        selected_boxes=selected_boxes,
+        month_is_complete=month_is_complete,
+        include_partial_month=include_partial_month,
+        format_pct=format_pct,
+        format_num=format_num,
+        apply_theme=apply_franchise_plotly_theme,
+        style_box_traces=style_box_traces,
+        color_minha=COLOR_MINHA_BOX,
+        color_rede=COLOR_REDE,
+        color_other=COLOR_OTHER,
+    )
+
+
+with tab_base:
+    extra_tabs.render_base_tab(
+        checkins_f=checkins_f,
+        minha_box=minha_box,
+        selected_boxes=selected_boxes,
+        month_is_complete=month_is_complete,
+        include_partial_month=include_partial_month,
+        data_max_real=data_max_real,
+        format_pct=format_pct,
+        format_num=format_num,
+        apply_theme=apply_franchise_plotly_theme,
+        color_minha=COLOR_MINHA_BOX,
+        color_rede=COLOR_REDE,
+        color_other=COLOR_OTHER,
+    )
+
+
+with tab_risco:
+    extra_tabs.render_risco_tab(
+        checkins_f=checkins_f,
+        checkins_hist=checkins,
+        minha_box=minha_box,
+        selected_boxes=selected_boxes,
+        format_pct=format_pct,
+        format_num=format_num,
+        apply_theme=apply_franchise_plotly_theme,
+        color_minha=COLOR_MINHA_BOX,
+        color_other=COLOR_OTHER,
+    )
+
+
+with tab_receita:
+    extra_tabs.render_receita_tab(
+        checkins_f=checkins_f,
+        selected_boxes=selected_boxes,
+        month_is_complete=month_is_complete,
+        include_partial_month=include_partial_month,
+        ticket_contrato=ticket_contrato,
+        repasse_gympass=repasse_gympass,
+        repasse_totalpass=repasse_totalpass,
+        format_pct=format_pct,
+        format_num=format_num,
+        apply_theme=apply_franchise_plotly_theme,
+        minha_box=minha_box,
+        color_minha=COLOR_MINHA_BOX,
+        color_other=COLOR_OTHER,
+    )
 
 
 with tab_extras:
