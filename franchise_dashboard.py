@@ -717,26 +717,255 @@ with tab_hours:
         st.dataframe(slot_highlights(worst_slots, "worst"), use_container_width=True, hide_index=True)
 
 with tab_hyrox:
-    st.header("Hyrox — impacto na retenção")
+    st.header("Hyrox")
+
+    # --- Retenção do programa Hyrox (todas as boxes com Hyrox) ---
+    hyrox_program_series = []
+    crossfit_program_series = []
+    boxes_with_hyrox = []
+
+    for box_name, box_df in checkins.groupby("Box"):
+        hyrox_only = box_df[box_df["Programa"].map(is_hyrox_program)].copy()
+        if hyrox_only.empty:
+            continue
+        boxes_with_hyrox.append(box_name)
+
+        hyrox_ret = retention_monthly_cohort(hyrox_only)
+        if not hyrox_ret.empty:
+            hyrox_ret = hyrox_ret.copy()
+            hyrox_ret["Box"] = box_name
+            hyrox_program_series.append(hyrox_ret)
+
+        cross_only = box_df[box_df["Programa"].map(is_core_program)].copy()
+        cross_ret = retention_monthly_cohort(cross_only)
+        if not cross_ret.empty:
+            cross_ret = cross_ret.copy()
+            cross_ret["Box"] = box_name
+            crossfit_program_series.append(cross_ret)
+
+    st.subheader("Retenção do programa Hyrox")
     st.caption(
-        "Comparação da retenção da box (todos os programas) antes vs depois do go-live de Hyrox. "
-        "Go-live = primeiro mês com volume mínimo de check-ins Hyrox. "
-        "Boxes sem Hyrox ou sem histórico pré-Hyrox suficiente ficam de fora."
+        "Coorte M-1 → M só com check-ins Hyrox, para **todas** as boxes que têm o programa. "
+        "Não depende da análise antes/depois."
+    )
+
+    if not boxes_with_hyrox:
+        st.info("Nenhuma box com Hyrox nas boxes selecionadas na sidebar.")
+    else:
+        hyrox_box_options = ["Todas"] + sorted(boxes_with_hyrox)
+        hyrox_box_focus = st.selectbox(
+            "Box (retenção Hyrox / comparativo)",
+            options=hyrox_box_options,
+            index=0,
+            key="hyrox_box_focus",
+        )
+
+        if not hyrox_program_series:
+            st.info("Sem série de retenção Hyrox calculável.")
+        else:
+            hyrox_ret_all = pd.concat(hyrox_program_series, ignore_index=True)
+            hyrox_ret_f = hyrox_ret_all[
+                (hyrox_ret_all["periodo"] >= start_date.to_period("M").to_timestamp())
+                & (hyrox_ret_all["periodo"] <= end_date.to_period("M").to_timestamp())
+            ].copy()
+            if hyrox_box_focus != "Todas":
+                hyrox_ret_f = hyrox_ret_f[hyrox_ret_f["Box"] == hyrox_box_focus]
+
+            if hyrox_ret_f.empty:
+                st.info("Sem retenção Hyrox no período filtrado para a seleção atual.")
+            else:
+                summary_hy = (
+                    hyrox_ret_f.groupby("Box")
+                    .agg(
+                        retencao_hyrox_media=("retencao", "mean"),
+                        retencao_hyrox_mediana=("retencao", "median"),
+                        meses=("retencao", "count"),
+                        base_media=("alunos_base", "mean"),
+                    )
+                    .reset_index()
+                    .sort_values("retencao_hyrox_media", ascending=False)
+                )
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Boxes com Hyrox", hyrox_ret_f["Box"].nunique())
+                c2.metric(
+                    "Retenção Hyrox média",
+                    format_pct(hyrox_ret_f["retencao"].mean()),
+                )
+                c3.metric(
+                    "Retenção Hyrox mediana",
+                    format_pct(hyrox_ret_f["retencao"].median()),
+                )
+                st.dataframe(
+                    summary_hy.assign(
+                        retencao_hyrox_media=lambda d: d["retencao_hyrox_media"].map(
+                            format_pct
+                        ),
+                        retencao_hyrox_mediana=lambda d: d["retencao_hyrox_mediana"].map(
+                            format_pct
+                        ),
+                        base_media=lambda d: d["base_media"].map(
+                            lambda v: format_num(v, 0)
+                        ),
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                fig = px.line(
+                    hyrox_ret_f,
+                    x="periodo",
+                    y="retencao",
+                    color="Box",
+                    markers=True,
+                    title="Evolução da retenção Hyrox (coorte M-1 → M)",
+                )
+                fig.update_layout(
+                    yaxis_tickformat=".0%",
+                    xaxis_title="Mês",
+                    yaxis_title="Retenção Hyrox",
+                )
+                style_period_line(fig, hyrox_ret_f["periodo"], kind="month")
+                st.plotly_chart(fig, use_container_width=True)
+
+        # --- Comparativo Hyrox vs CrossFit ---
+        st.subheader("Comparativo Hyrox vs CrossFit")
+        st.caption(
+            "Mesma coorte M-1 → M. CrossFit = programas core (CrossFit / Cross / Cross Light / Kids)."
+        )
+        if not hyrox_program_series or not crossfit_program_series:
+            st.info("Sem dados suficientes para comparar Hyrox vs CrossFit.")
+        else:
+            hyrox_cmp = pd.concat(hyrox_program_series, ignore_index=True)
+            cross_cmp = pd.concat(crossfit_program_series, ignore_index=True)
+            period_lo = start_date.to_period("M").to_timestamp()
+            period_hi = end_date.to_period("M").to_timestamp()
+            hyrox_cmp = hyrox_cmp[
+                (hyrox_cmp["periodo"] >= period_lo) & (hyrox_cmp["periodo"] <= period_hi)
+            ]
+            cross_cmp = cross_cmp[
+                (cross_cmp["periodo"] >= period_lo) & (cross_cmp["periodo"] <= period_hi)
+            ]
+            if hyrox_box_focus != "Todas":
+                hyrox_cmp = hyrox_cmp[hyrox_cmp["Box"] == hyrox_box_focus]
+                cross_cmp = cross_cmp[cross_cmp["Box"] == hyrox_box_focus]
+
+            hyrox_by_box = (
+                hyrox_cmp.groupby("Box")["retencao"].mean().rename("retencao_hyrox")
+            )
+            cross_by_box = (
+                cross_cmp.groupby("Box")["retencao"].mean().rename("retencao_crossfit")
+            )
+            compare = (
+                pd.concat([hyrox_by_box, cross_by_box], axis=1)
+                .dropna(subset=["retencao_hyrox"])
+                .reset_index()
+            )
+            compare["delta_hyrox_vs_cross"] = (
+                compare["retencao_hyrox"] - compare["retencao_crossfit"]
+            )
+            compare = compare.sort_values("delta_hyrox_vs_cross", ascending=False)
+
+            if compare.empty:
+                st.info("Sem sobreposição de boxes/período para o comparativo.")
+            else:
+                st.dataframe(
+                    compare.assign(
+                        retencao_hyrox=lambda d: d["retencao_hyrox"].map(format_pct),
+                        retencao_crossfit=lambda d: d["retencao_crossfit"].map(
+                            format_pct
+                        ),
+                        delta_hyrox_vs_cross=lambda d: d["delta_hyrox_vs_cross"].map(
+                            lambda v: f"{v:+.1%}" if pd.notna(v) else "-"
+                        ),
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                fig = go.Figure()
+                fig.add_trace(
+                    go.Bar(
+                        name="Hyrox",
+                        x=compare["Box"],
+                        y=compare["retencao_hyrox"],
+                    )
+                )
+                fig.add_trace(
+                    go.Bar(
+                        name="CrossFit (core)",
+                        x=compare["Box"],
+                        y=compare["retencao_crossfit"],
+                    )
+                )
+                fig.update_layout(
+                    barmode="group",
+                    title="Retenção média no período — Hyrox vs CrossFit",
+                    yaxis_tickformat=".0%",
+                    yaxis_title="Retenção",
+                    xaxis_title="",
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+                # evolução lado a lado (média rede ou box selecionada)
+                hyrox_ts = (
+                    hyrox_cmp.groupby("periodo")["retencao"].mean().rename("Hyrox")
+                )
+                cross_ts = (
+                    cross_cmp.groupby("periodo")["retencao"].mean().rename("CrossFit")
+                )
+                ts = pd.concat([hyrox_ts, cross_ts], axis=1).reset_index()
+                ts_long = ts.melt(
+                    id_vars="periodo",
+                    value_vars=["Hyrox", "CrossFit"],
+                    var_name="Programa",
+                    value_name="retencao",
+                ).dropna()
+                if not ts_long.empty:
+                    title_suffix = (
+                        hyrox_box_focus
+                        if hyrox_box_focus != "Todas"
+                        else "média das boxes"
+                    )
+                    fig = px.line(
+                        ts_long,
+                        x="periodo",
+                        y="retencao",
+                        color="Programa",
+                        markers=True,
+                        title=f"Evolução mensal Hyrox vs CrossFit ({title_suffix})",
+                    )
+                    fig.update_layout(
+                        yaxis_tickformat=".0%",
+                        xaxis_title="Mês",
+                        yaxis_title="Retenção",
+                    )
+                    style_period_line(fig, ts_long["periodo"], kind="month")
+                    st.plotly_chart(fig, use_container_width=True)
+
+    # --- Antes vs depois (só boxes elegíveis) ---
+    st.subheader("Impacto antes vs depois do go-live")
+    st.caption(
+        "Retenção da box inteira (todos os programas) antes vs depois do go-live de Hyrox. "
+        "Boxes sem histórico pré-Hyrox suficiente ficam de fora desta seção."
     )
 
     hyrox_impact_rows = []
-    hyrox_program_series = []
     skipped = []
 
     for box_name, box_df in checkins.groupby("Box"):
-        go_live = hyrox_go_live_month(box_df, min_monthly_checkins=int(hyrox_min_monthly))
+        go_live = hyrox_go_live_month(
+            box_df, min_monthly_checkins=int(hyrox_min_monthly)
+        )
         if go_live is None:
-            skipped.append({"Box": box_name, "motivo": "Sem Hyrox (ou volume insuficiente)"})
+            skipped.append(
+                {"Box": box_name, "motivo": "Sem Hyrox (ou volume insuficiente)"}
+            )
             continue
 
         overall = retention_monthly_cohort(box_df)
         if overall.empty:
-            skipped.append({"Box": box_name, "motivo": "Sem retenção mensal calculável"})
+            skipped.append(
+                {"Box": box_name, "motivo": "Sem retenção mensal calculável"}
+            )
             continue
 
         before = overall[overall["periodo"] < go_live]
@@ -753,13 +982,7 @@ with tab_hyrox:
             )
             continue
 
-        hyrox_only = box_df[box_df["Programa"].map(is_hyrox_program)].copy()
-        hyrox_ret = retention_monthly_cohort(hyrox_only)
-        if not hyrox_ret.empty:
-            hyrox_ret = hyrox_ret.copy()
-            hyrox_ret["Box"] = box_name
-            hyrox_program_series.append(hyrox_ret)
-
+        hyrox_only = box_df[box_df["Programa"].map(is_hyrox_program)]
         hyrox_impact_rows.append(
             {
                 "Box": box_name,
@@ -772,9 +995,6 @@ with tab_hyrox:
                     after["retencao"].mean() - before["retencao"].mean()
                     if len(after)
                     else np.nan
-                ),
-                "retencao_hyrox_media": (
-                    hyrox_ret["retencao"].mean() if not hyrox_ret.empty else np.nan
                 ),
                 "checkins_hyrox": int(len(hyrox_only)),
                 "alunos_hyrox": int(hyrox_only["Cliente Limpo"].nunique()),
@@ -792,7 +1012,9 @@ with tab_hyrox:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Boxes na análise", len(impact))
         c2.metric("Média retenção antes", format_pct(impact["retencao_antes"].mean()))
-        c3.metric("Média retenção depois", format_pct(impact["retencao_depois"].mean()))
+        c3.metric(
+            "Média retenção depois", format_pct(impact["retencao_depois"].mean())
+        )
         c4.metric(
             "Delta médio",
             (
@@ -809,25 +1031,14 @@ with tab_hyrox:
         show_impact["delta_pp"] = show_impact["delta_pp"].map(
             lambda v: f"{v:+.1%}" if pd.notna(v) else "-"
         )
-        show_impact["retencao_hyrox_media"] = show_impact["retencao_hyrox_media"].map(
-            format_pct
-        )
         st.dataframe(show_impact, use_container_width=True, hide_index=True)
 
         fig = go.Figure()
         fig.add_trace(
-            go.Bar(
-                name="Antes Hyrox",
-                x=impact["Box"],
-                y=impact["retencao_antes"],
-            )
+            go.Bar(name="Antes Hyrox", x=impact["Box"], y=impact["retencao_antes"])
         )
         fig.add_trace(
-            go.Bar(
-                name="Depois Hyrox",
-                x=impact["Box"],
-                y=impact["retencao_depois"],
-            )
+            go.Bar(name="Depois Hyrox", x=impact["Box"], y=impact["retencao_depois"])
         )
         fig.update_layout(
             barmode="group",
@@ -838,60 +1049,11 @@ with tab_hyrox:
         )
         st.plotly_chart(fig, use_container_width=True)
 
-    st.subheader("Retenção do programa Hyrox")
-    st.caption(
-        "Mesmo cálculo de coorte M-1 → M, mas só com check-ins de programas Hyrox. "
-        "Base = alunos com Hyrox em M-1; retidos = voltaram em Hyrox em M."
-    )
-    if not hyrox_program_series:
-        st.info("Sem série de retenção Hyrox suficiente nas boxes selecionadas.")
-    else:
-        hyrox_ret_all = pd.concat(hyrox_program_series, ignore_index=True)
-        hyrox_ret_f = hyrox_ret_all[
-            (hyrox_ret_all["periodo"] >= start_date.to_period("M").to_timestamp())
-            & (hyrox_ret_all["periodo"] <= end_date.to_period("M").to_timestamp())
-        ]
-        summary_hy = (
-            hyrox_ret_f.groupby("Box")
-            .agg(
-                retencao_hyrox_media=("retencao", "mean"),
-                retencao_hyrox_mediana=("retencao", "median"),
-                meses=("retencao", "count"),
-                base_media=("alunos_base", "mean"),
-            )
-            .reset_index()
-            .sort_values("retencao_hyrox_media", ascending=False)
-        )
-        st.dataframe(
-            summary_hy.assign(
-                retencao_hyrox_media=lambda d: d["retencao_hyrox_media"].map(format_pct),
-                retencao_hyrox_mediana=lambda d: d["retencao_hyrox_mediana"].map(
-                    format_pct
-                ),
-                base_media=lambda d: d["base_media"].map(lambda v: format_num(v, 0)),
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
-        fig = px.line(
-            hyrox_ret_f,
-            x="periodo",
-            y="retencao",
-            color="Box",
-            markers=True,
-            title="Evolução da retenção Hyrox (coorte M-1 → M)",
-        )
-        fig.update_layout(
-            yaxis_tickformat=".0%",
-            xaxis_title="Mês",
-            yaxis_title="Retenção Hyrox",
-        )
-        style_period_line(fig, hyrox_ret_f["periodo"], kind="month")
-        st.plotly_chart(fig, use_container_width=True)
-
     if skipped:
         with st.expander("Boxes fora da análise antes/depois"):
-            st.dataframe(pd.DataFrame(skipped), use_container_width=True, hide_index=True)
+            st.dataframe(
+                pd.DataFrame(skipped), use_container_width=True, hide_index=True
+            )
 
 
 with tab_extras:
