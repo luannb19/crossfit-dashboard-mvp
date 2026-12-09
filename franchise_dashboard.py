@@ -88,28 +88,51 @@ def format_num(value, decimals=1):
     return f"{value:.{decimals}f}"
 
 
+_PARTNER_SUFFIX_RE = re.compile(
+    r"""
+    [\s\-\*_#]*          # separators before the tag
+    [\(\[]?              # optional opening bracket
+    (?:
+        GYMPASS(?:\s*(?:SILVER|GOLD|LIGHT|\+))?
+        | WELLHUB
+        | TOTAL\s*PASS
+    )
+    [\)\]]?              # optional closing bracket
+    (?:\s*\+)?           # trailing plus
+    [\s\d]*              # trailing spaces / CPF digits sometimes glued
+    $
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
 def clean_client_name(name):
+    """Normaliza nome e remove sufixos Gympass/Total Pass/Wellhub para dedupe."""
     name = str(name).strip()
-    name = re.sub(r"\s+GYMPASS$", "", name, flags=re.IGNORECASE)
-    name = re.sub(r"\s+TOTAL\s*PASS$", "", name, flags=re.IGNORECASE)
+    # Remove tags repetidas no fim: " - GYMPASS", "(GYMPASS)", "GYMPASS+", "TOTALPASS]" etc.
+    prev = None
+    while prev != name:
+        prev = name
+        name = _PARTNER_SUFFIX_RE.sub("", name).rstrip(" -_*#")
     name = re.sub(r"\s+", " ", name)
     return name.strip().upper()
 
 
 def classify_origin_from_name_and_origin(row):
-    """Separa contrato da box de Gympass/Total Pass (mesma lógica do dashboard single-box)."""
+    """Separa contrato da box de Gympass/Total Pass/Wellhub.
+
+    Detecta a tag **em qualquer lugar** do nome (não só no final exato),
+    cobrindo variantes como `(GYMPASS)`, `GYMPASS+`, `GYMPASS SILVER`,
+    `TOTALPASS)`, etc. — que o endswith antigo classificava errado como Contrato Box.
+    """
     name = str(row.get("Cliente", "")).strip().upper()
     origem = str(row.get("Origem", "")).strip().upper()
+    blob = f"{name} {origem}"
 
-    if name.endswith("GYMPASS") or "GYMPASS" in origem or "WELLHUB" in origem:
+    if "GYMPASS" in blob or "WELLHUB" in blob:
         return "Gympass"
 
-    if (
-        name.endswith("TOTAL PASS")
-        or name.endswith("TOTALPASS")
-        or "TOTAL PASS" in origem
-        or "TOTALPASS" in origem.replace(" ", "")
-    ):
+    if "TOTAL PASS" in blob or "TOTALPASS" in blob.replace(" ", ""):
         return "Total Pass"
 
     return "Contrato Box"
@@ -291,21 +314,29 @@ def brazilian_holiday_dates(years):
     return set(d.normalize() for d in fixed + movable)
 
 
-def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> pd.DataFrame:
+def count_hyrox_primary_students(
+    df: pd.DataFrame,
+    threshold: float = 0.60,
+    min_checkins_mes: int = 2,
+) -> pd.DataFrame:
     """Média mensal de alunos com share Hyrox >= threshold.
 
     O share é calculado **dentro de cada mês** (não no período inteiro),
     e depois tiramos a média dos meses. Assim evitamos somar a base
     acumulada de 1–2 anos e parecer que a box tem centenas de alunos Hyrox.
 
-    Conta só **Contrato Box** (exclui Gympass/Total Pass), para o total da box
-    e o % Hyrox refletirem a base própria — não day-pass/parceiros.
+    Inclui Contrato Box + Gympass + Total Pass. Para não inflar com visita
+    única, só conta quem teve >= min_checkins_mes check-ins no mês.
+    O "último mês" é o último mês **completo** no recorte (ignora mês parcial).
     """
     empty_cols = [
         "Box",
         "alunos_hyrox_primarios",
         "alunos_hyrox_ultimo_mes",
         "alunos_box_ultimo_mes",
+        "alunos_contrato_ultimo_mes",
+        "alunos_gympass_ultimo_mes",
+        "alunos_totalpass_ultimo_mes",
         "pct_hyrox_periodo",
     ]
     if df.empty:
@@ -314,22 +345,38 @@ def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> p
     tmp = df.copy()
     if "Origem Grupo" not in tmp.columns:
         tmp["Origem Grupo"] = tmp.apply(classify_origin_from_name_and_origin, axis=1)
-    tmp = tmp[tmp["Origem Grupo"] == "Contrato Box"].copy()
+    if "Mês" not in tmp.columns:
+        tmp["Mês"] = month_start(pd.to_datetime(tmp["Data Base"], errors="coerce"))
+    tmp = tmp.dropna(subset=["Mês", "Cliente Limpo"]).copy()
     if tmp.empty:
         return pd.DataFrame(columns=empty_cols)
 
-    if "Mês" not in tmp.columns:
-        tmp["Mês"] = month_start(pd.to_datetime(tmp["Data Base"], errors="coerce"))
     tmp["is_hyrox"] = tmp["Programa"].map(is_hyrox_program)
 
-    by_student_month = (
-        tmp.groupby(["Box", "Mês", "Cliente Limpo"])
+    by_origin = (
+        tmp.groupby(["Box", "Mês", "Cliente Limpo", "Origem Grupo"], dropna=False)
         .agg(
             total_checkins=("is_hyrox", "size"),
             hyrox_checkins=("is_hyrox", "sum"),
         )
         .reset_index()
+        .sort_values("total_checkins", ascending=False)
     )
+    # Consolida pessoa no mês; origem = a com mais check-ins.
+    by_student_month = (
+        by_origin.groupby(["Box", "Mês", "Cliente Limpo"], as_index=False)
+        .agg(
+            total_checkins=("total_checkins", "sum"),
+            hyrox_checkins=("hyrox_checkins", "sum"),
+            **{"Origem Grupo": ("Origem Grupo", "first")},
+        )
+    )
+    by_student_month = by_student_month[
+        by_student_month["total_checkins"] >= min_checkins_mes
+    ].copy()
+    if by_student_month.empty:
+        return pd.DataFrame(columns=empty_cols)
+
     by_student_month["share_hyrox"] = (
         by_student_month["hyrox_checkins"] / by_student_month["total_checkins"]
     )
@@ -343,22 +390,51 @@ def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> p
         .reset_index()
     )
     monthly_total = (
-        tmp.groupby(["Box", "Mês"])["Cliente Limpo"]
+        by_student_month.groupby(["Box", "Mês"])["Cliente Limpo"]
         .nunique()
         .rename("alunos_box_mes")
         .reset_index()
     )
+    monthly_origin = (
+        by_student_month.groupby(["Box", "Mês", "Origem Grupo"])["Cliente Limpo"]
+        .nunique()
+        .unstack(fill_value=0)
+        .reset_index()
+    )
+    for col in ["Contrato Box", "Gympass", "Total Pass"]:
+        if col not in monthly_origin.columns:
+            monthly_origin[col] = 0
+
     monthly_counts = monthly_total.merge(
         monthly_hyrox, on=["Box", "Mês"], how="left"
+    ).merge(
+        monthly_origin[
+            ["Box", "Mês", "Contrato Box", "Gympass", "Total Pass"]
+        ],
+        on=["Box", "Mês"],
+        how="left",
     )
     monthly_counts["alunos_hyrox_mes"] = (
         monthly_counts["alunos_hyrox_mes"].fillna(0).astype(int)
     )
+    for col in ["Contrato Box", "Gympass", "Total Pass"]:
+        monthly_counts[col] = monthly_counts[col].fillna(0).astype(int)
     monthly_counts["pct_hyrox_mes"] = np.where(
         monthly_counts["alunos_box_mes"] > 0,
         monthly_counts["alunos_hyrox_mes"] / monthly_counts["alunos_box_mes"],
         np.nan,
     )
+
+    # Último mês completo por box: se o mês final do recorte não chega perto
+    # do fim do mês civil, usa o mês anterior.
+    max_day = (
+        tmp.groupby(["Box", "Mês"])["Data Base"]
+        .max()
+        .rename("max_dia")
+        .reset_index()
+    )
+    monthly_counts = monthly_counts.merge(max_day, on=["Box", "Mês"], how="left")
+    monthly_counts["mes_completo"] = monthly_counts["max_dia"].dt.day >= 28
 
     summary = (
         monthly_counts.groupby("Box")
@@ -368,25 +444,34 @@ def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> p
         )
         .reset_index()
     )
-    last_by_box = (
-        monthly_counts.sort_values("Mês")
-        .groupby("Box", as_index=False)
-        .tail(1)[["Box", "alunos_hyrox_mes", "alunos_box_mes"]]
-        .rename(
-            columns={
-                "alunos_hyrox_mes": "alunos_hyrox_ultimo_mes",
-                "alunos_box_mes": "alunos_box_ultimo_mes",
+
+    last_rows = []
+    for box_name, group in monthly_counts.groupby("Box"):
+        group = group.sort_values("Mês")
+        complete = group[group["mes_completo"]]
+        chosen = complete.iloc[-1] if not complete.empty else group.iloc[-1]
+        last_rows.append(
+            {
+                "Box": box_name,
+                "alunos_hyrox_ultimo_mes": int(chosen["alunos_hyrox_mes"]),
+                "alunos_box_ultimo_mes": int(chosen["alunos_box_mes"]),
+                "alunos_contrato_ultimo_mes": int(chosen["Contrato Box"]),
+                "alunos_gympass_ultimo_mes": int(chosen["Gympass"]),
+                "alunos_totalpass_ultimo_mes": int(chosen["Total Pass"]),
             }
         )
-    )
+    last_by_box = pd.DataFrame(last_rows)
     summary = summary.merge(last_by_box, on="Box", how="left")
     summary["alunos_hyrox_primarios"] = summary["alunos_hyrox_primarios"].round(1)
-    summary["alunos_hyrox_ultimo_mes"] = (
-        summary["alunos_hyrox_ultimo_mes"].fillna(0).astype(int)
-    )
-    summary["alunos_box_ultimo_mes"] = (
-        summary["alunos_box_ultimo_mes"].fillna(0).astype(int)
-    )
+    int_cols = [
+        "alunos_hyrox_ultimo_mes",
+        "alunos_box_ultimo_mes",
+        "alunos_contrato_ultimo_mes",
+        "alunos_gympass_ultimo_mes",
+        "alunos_totalpass_ultimo_mes",
+    ]
+    for col in int_cols:
+        summary[col] = summary[col].fillna(0).astype(int)
     return summary
 
 
@@ -414,6 +499,9 @@ aulas_all["Data"] = pd.to_datetime(aulas_all["Data"], errors="coerce")
 checkins_all = checkins_all.dropna(subset=["Data Base", "Box"])
 aulas_all = aulas_all.dropna(subset=["Data", "Box"])
 checkins_all["Cliente Limpo"] = checkins_all["Cliente"].apply(clean_client_name)
+checkins_all["Origem Grupo"] = checkins_all.apply(
+    classify_origin_from_name_and_origin, axis=1
+)
 checkins_all["Semana"] = week_start(checkins_all["Data Base"])
 checkins_all["Mês"] = month_start(checkins_all["Data Base"])
 checkins_all["Dia"] = checkins_all["Data Base"].dt.normalize()
@@ -1137,10 +1225,11 @@ with tab_hyrox:
         st.caption(
             "Mesma coorte M-1 → M. CrossFit = programas core (CrossFit / Cross / Cross Light / Kids). "
             "Aluno Hyrox primário = em cada mês, ≥60% dos check-ins da pessoa foram Hyrox. "
-            "Contagens de alunos usam só **Contrato Box** (exclui Gympass/Total Pass). "
-            "`alunos_hyrox_primarios` = média mensal; "
-            "`alunos_box_ultimo_mes` = alunos distintos (contrato) no último mês do filtro; "
-            "`pct_hyrox_periodo` = média mensal de (Hyrox primários / alunos contrato da box)."
+            "Contagens incluem Contrato + Gympass + Total Pass, mas só quem teve "
+            "**≥2 check-ins no mês** (evita inflar com visita única). "
+            "`alunos_box_ultimo_mes` = último mês completo do filtro; "
+            "colunas contrato/gympass/totalpass mostram o breakdown; "
+            "`pct_hyrox_periodo` = média mensal de (Hyrox primários / alunos da box)."
         )
         if not hyrox_program_series or not crossfit_program_series:
             st.info("Sem dados suficientes para comparar Hyrox vs CrossFit.")
@@ -1183,12 +1272,14 @@ with tab_hyrox:
             compare["alunos_hyrox_primarios"] = compare[
                 "alunos_hyrox_primarios"
             ].fillna(0)
-            compare["alunos_hyrox_ultimo_mes"] = (
-                compare["alunos_hyrox_ultimo_mes"].fillna(0).astype(int)
-            )
-            compare["alunos_box_ultimo_mes"] = (
-                compare["alunos_box_ultimo_mes"].fillna(0).astype(int)
-            )
+            for col in [
+                "alunos_hyrox_ultimo_mes",
+                "alunos_box_ultimo_mes",
+                "alunos_contrato_ultimo_mes",
+                "alunos_gympass_ultimo_mes",
+                "alunos_totalpass_ultimo_mes",
+            ]:
+                compare[col] = compare[col].fillna(0).astype(int)
             compare["pct_hyrox_periodo"] = compare["pct_hyrox_periodo"].fillna(np.nan)
 
             compare = compare.sort_values("delta_hyrox_vs_cross", ascending=False)
@@ -1219,6 +1310,9 @@ with tab_hyrox:
                             "delta_hyrox_vs_cross",
                             "alunos_hyrox_ultimo_mes",
                             "alunos_box_ultimo_mes",
+                            "alunos_contrato_ultimo_mes",
+                            "alunos_gympass_ultimo_mes",
+                            "alunos_totalpass_ultimo_mes",
                             "pct_hyrox_periodo",
                             "alunos_hyrox_primarios",
                         ]
