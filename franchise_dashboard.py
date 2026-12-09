@@ -238,30 +238,71 @@ def hyrox_go_live_month(box_df: pd.DataFrame, min_monthly_checkins: int = 10):
 
 
 def count_hyrox_primary_students(df: pd.DataFrame, threshold: float = 0.60) -> pd.DataFrame:
-    """Alunos com share de check-ins Hyrox >= threshold, por box."""
+    """Média mensal de alunos com share Hyrox >= threshold.
+
+    O share é calculado **dentro de cada mês** (não no período inteiro),
+    e depois tiramos a média dos meses. Assim evitamos somar a base
+    acumulada de 1–2 anos e parecer que a box tem centenas de alunos Hyrox.
+    """
     if df.empty:
-        return pd.DataFrame(columns=["Box", "alunos_hyrox_primarios"])
+        return pd.DataFrame(
+            columns=["Box", "alunos_hyrox_primarios", "alunos_hyrox_ultimo_mes"]
+        )
 
     tmp = df.copy()
+    if "Mês" not in tmp.columns:
+        tmp["Mês"] = month_start(pd.to_datetime(tmp["Data Base"], errors="coerce"))
     tmp["is_hyrox"] = tmp["Programa"].map(is_hyrox_program)
-    by_student = (
-        tmp.groupby(["Box", "Cliente Limpo"])
+
+    by_student_month = (
+        tmp.groupby(["Box", "Mês", "Cliente Limpo"])
         .agg(
             total_checkins=("is_hyrox", "size"),
             hyrox_checkins=("is_hyrox", "sum"),
         )
         .reset_index()
     )
-    by_student["share_hyrox"] = (
-        by_student["hyrox_checkins"] / by_student["total_checkins"]
+    by_student_month["share_hyrox"] = (
+        by_student_month["hyrox_checkins"] / by_student_month["total_checkins"]
     )
-    primary = by_student[by_student["share_hyrox"] >= threshold]
-    return (
-        primary.groupby("Box")["Cliente Limpo"]
+    primary_month = by_student_month[
+        by_student_month["share_hyrox"] >= threshold
+    ]
+    monthly_counts = (
+        primary_month.groupby(["Box", "Mês"])["Cliente Limpo"]
         .nunique()
+        .rename("alunos_hyrox_mes")
+        .reset_index()
+    )
+    # Garante meses sem primários entrando como 0 na média.
+    all_months = (
+        tmp.groupby(["Box", "Mês"]).size().reset_index()[["Box", "Mês"]]
+    )
+    monthly_counts = all_months.merge(
+        monthly_counts, on=["Box", "Mês"], how="left"
+    )
+    monthly_counts["alunos_hyrox_mes"] = (
+        monthly_counts["alunos_hyrox_mes"].fillna(0).astype(int)
+    )
+
+    summary = (
+        monthly_counts.groupby("Box")["alunos_hyrox_mes"]
+        .mean()
         .rename("alunos_hyrox_primarios")
         .reset_index()
     )
+    last_by_box = (
+        monthly_counts.sort_values("Mês")
+        .groupby("Box", as_index=False)
+        .tail(1)[["Box", "alunos_hyrox_mes"]]
+        .rename(columns={"alunos_hyrox_mes": "alunos_hyrox_ultimo_mes"})
+    )
+    summary = summary.merge(last_by_box, on="Box", how="left")
+    summary["alunos_hyrox_primarios"] = summary["alunos_hyrox_primarios"].round(1)
+    summary["alunos_hyrox_ultimo_mes"] = (
+        summary["alunos_hyrox_ultimo_mes"].fillna(0).astype(int)
+    )
+    return summary
 
 
 aulas_all, checkins_all, manifest = load_all_boxes()
@@ -396,6 +437,36 @@ daily_stats = (
     .reset_index()
 )
 
+# Média mensal de alunos distintos com check-in no período.
+monthly_unique_students = (
+    checkins_f.groupby(["Box", "Mês"])["Cliente Limpo"]
+    .nunique()
+    .rename("alunos_unicos_mes")
+    .reset_index()
+)
+avg_unique_students = (
+    monthly_unique_students.groupby("Box")
+    .agg(
+        media_alunos_unicos_mes=("alunos_unicos_mes", "mean"),
+        mediana_alunos_unicos_mes=("alunos_unicos_mes", "median"),
+        alunos_unicos_periodo=("alunos_unicos_mes", "max"),  # placeholder, replaced below
+    )
+    .reset_index()
+)
+# Total de alunos distintos no período inteiro (não é média).
+unique_in_period = (
+    checkins_f.groupby("Box")["Cliente Limpo"]
+    .nunique()
+    .rename("alunos_unicos_periodo")
+    .reset_index()
+)
+avg_unique_students = avg_unique_students.drop(columns=["alunos_unicos_periodo"]).merge(
+    unique_in_period, on="Box", how="left"
+)
+avg_unique_students["media_alunos_unicos_mes"] = avg_unique_students[
+    "media_alunos_unicos_mes"
+].round(1)
+
 active_cutoff = checkins_f["Data Base"].max() - timedelta(days=active_window_days)
 active = (
     checkins_f[checkins_f["Data Base"] >= active_cutoff]
@@ -450,6 +521,7 @@ retention_all = (
 )
 
 ranking = daily_stats.merge(active, on="Box", how="left")
+ranking = ranking.merge(avg_unique_students, on="Box", how="left")
 ranking = ranking.merge(ocup_stats, on="Box", how="left")
 ranking = ranking.merge(retention_stats, on="Box", how="left")
 ranking = ranking.sort_values("retencao_media", ascending=False)
@@ -471,19 +543,24 @@ with tab_rank:
     st.caption(
         "Retenção = dos alunos que treinaram no mês anterior (M-1), quantos voltaram no mês (M). "
         "Retenção média no período = média dessas taxas mensais no filtro de datas "
-        "(não é só o mês atual)."
+        "(não é só o mês atual). "
+        "Média de alunos únicos/mês = média mensal de alunos distintos com check-in."
     )
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Boxes no filtro", len(selected_boxes))
     c2.metric(
         "Retenção média rede",
         format_pct(ranking["retencao_media"].mean()),
     )
     c3.metric(
+        "Alunos únicos/mês (média rede)",
+        format_num(ranking["media_alunos_unicos_mes"].mean(), 0),
+    )
+    c4.metric(
         "Check-ins/dia (média rede)",
         format_num(ranking["media_checkins_dia"].mean()),
     )
-    c4.metric(
+    c5.metric(
         "Ocupação média rede",
         format_pct(ranking["ocupacao_media"].mean()),
     )
@@ -492,11 +569,37 @@ with tab_rank:
     show["retencao_media"] = show["retencao_media"].map(format_pct)
     show["retencao_mediana"] = show["retencao_mediana"].map(format_pct)
     show["retencao_ultimo_mes"] = show["retencao_ultimo_mes"].map(format_pct)
+    show["media_alunos_unicos_mes"] = show["media_alunos_unicos_mes"].map(
+        lambda v: format_num(v, 0)
+    )
+    show["mediana_alunos_unicos_mes"] = show["mediana_alunos_unicos_mes"].map(
+        lambda v: format_num(v, 0)
+    )
     show["media_checkins_dia"] = show["media_checkins_dia"].map(format_num)
     show["mediana_checkins_dia"] = show["mediana_checkins_dia"].map(format_num)
     show["ocupacao_media"] = show["ocupacao_media"].map(format_pct)
     show["ocupacao_mediana"] = show["ocupacao_mediana"].map(format_pct)
     show["media_alunos_aula"] = show["media_alunos_aula"].map(format_num)
+    # Ordem amigável das colunas principais.
+    preferred_cols = [
+        "Box",
+        "retencao_media",
+        "retencao_mediana",
+        "retencao_ultimo_mes",
+        "media_alunos_unicos_mes",
+        "mediana_alunos_unicos_mes",
+        "alunos_unicos_periodo",
+        "alunos_ativos",
+        "media_checkins_dia",
+        "mediana_checkins_dia",
+        "ocupacao_media",
+        "ocupacao_mediana",
+        "media_alunos_aula",
+        "aulas",
+        "dias_com_checkin",
+        "total_checkins",
+    ]
+    show = show[[c for c in preferred_cols if c in show.columns]]
     st.dataframe(show, use_container_width=True, hide_index=True)
 
     col1, col2 = st.columns(2)
@@ -857,7 +960,8 @@ with tab_hyrox:
         st.subheader("Comparativo Hyrox vs CrossFit")
         st.caption(
             "Mesma coorte M-1 → M. CrossFit = programas core (CrossFit / Cross / Cross Light / Kids). "
-            "Aluno Hyrox = ≥60% dos check-ins da pessoa no período são de programas Hyrox."
+            "Aluno Hyrox primário = em cada mês, ≥60% dos check-ins da pessoa foram Hyrox; "
+            "a coluna mostra a **média mensal** desses alunos (não o acumulado do período)."
         )
         if not hyrox_program_series or not crossfit_program_series:
             st.info("Sem dados suficientes para comparar Hyrox vs CrossFit.")
@@ -897,8 +1001,11 @@ with tab_hyrox:
                 primary_base = primary_base[primary_base["Box"] == hyrox_box_focus]
             primary_counts = count_hyrox_primary_students(primary_base, threshold=0.60)
             compare = compare.merge(primary_counts, on="Box", how="left")
-            compare["alunos_hyrox_primarios"] = (
-                compare["alunos_hyrox_primarios"].fillna(0).astype(int)
+            compare["alunos_hyrox_primarios"] = compare[
+                "alunos_hyrox_primarios"
+            ].fillna(0)
+            compare["alunos_hyrox_ultimo_mes"] = (
+                compare["alunos_hyrox_ultimo_mes"].fillna(0).astype(int)
             )
 
             compare = compare.sort_values("delta_hyrox_vs_cross", ascending=False)
@@ -915,6 +1022,9 @@ with tab_hyrox:
                         delta_hyrox_vs_cross=lambda d: d["delta_hyrox_vs_cross"].map(
                             lambda v: f"{v:+.1%}" if pd.notna(v) else "-"
                         ),
+                        alunos_hyrox_primarios=lambda d: d[
+                            "alunos_hyrox_primarios"
+                        ].map(lambda v: format_num(v, 1)),
                     )[
                         [
                             "Box",
@@ -922,6 +1032,7 @@ with tab_hyrox:
                             "retencao_crossfit",
                             "delta_hyrox_vs_cross",
                             "alunos_hyrox_primarios",
+                            "alunos_hyrox_ultimo_mes",
                         ]
                     ],
                     use_container_width=True,
